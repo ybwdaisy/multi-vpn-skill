@@ -8,7 +8,8 @@ const {plan,digest,candidate,owns,fingerprint}=require('./split-plan.cjs');
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 const exec=require('node:util').promisify(cp.execFile);
 const run=(bin,args)=>cp.execFileSync(bin,args,{encoding:'utf8',timeout:2000,stdio:['ignore','pipe','pipe']});
-const routerPath=path.join(__dirname,'../../clash-smart-routing/scripts/clash-router.cjs');
+const verge=require('./verge.cjs');
+const {overlay}=require('./overlay.cjs');
 
 async function healthy(port, direct=false) {
   const sites=[['https://chatgpt.com/robots.txt','200'],['https://www.google.com/generate_204','204'],['https://github.com/robots.txt','200']];
@@ -19,21 +20,8 @@ async function healthy(port, direct=false) {
   return codes[0] && (codes[1]||codes[2]);
 }
 
-function controller() {
-  const router=require(routerPath);
-  const selection=router.activeSelection();
-  if(selection.status!=='active'||selection.client!=='verge')throw Error('Verge not ready');
-  const ctx=router.load(selection.root);
-  const api=router.controller(ctx,{followActive:true,timeoutMs:2400});
-  return {ctx,inspect:()=>api('GET','/configs'),
-    reload:async config=>{
-      if (digest(router.load(selection.root).config)!==digest(ctx.config)) throw Error('configuration changed');
-      await api('PUT','/configs?force=false',{payload:JSON.stringify(config)});
-    }};
-}
-
 function create({root,stateFile,write,read}, deps={}) {
-  const connect=deps.connect||controller;
+  const connect=deps.connect||verge.controller;
   const probe=deps.probe||healthy;
   const currentVPN=deps.currentVPN||network.discover;
   const scopeReady=deps.scopeReady||scope.ready;
@@ -54,11 +42,13 @@ function create({root,stateFile,write,read}, deps={}) {
     if(!saved)return;
     const client=connect();
     const live=await client.inspect();
-    if(owns(live,saved) || (saved.pending && (live.tun?.enable||live.sniffing))) {
+    const partial=saved.pending && live['mixed-port']===saved.port && live.sniffing &&
+      !live.tun?.['route-address']?.length && !client.ctx.config.sniffer?.enable;
+    if(owns(live,saved) || partial) {
       // Reload the manager's latest file. Do not write the subscription or replay an old profile.
       if(client.ctx.config.tun?.enable || client.ctx.root!==saved.root)throw Error('Verge settings changed');
       await client.reload(client.ctx.config);
-      if((await client.inspect()).tun.enable)throw Error('TUN still active');
+      if((await client.inspect()).tun?.enable)throw Error('TUN still active');
     }
     drop('owner');
   }
@@ -91,9 +81,14 @@ function create({root,stateFile,write,read}, deps={}) {
       system('/usr/sbin/netstat',['-rn','-f','inet']),system('/usr/sbin/scutil',['--dns']),
       ip=>system('/sbin/route',['-n','get',ip]).match(/^\s*interface:\s*(\S+)/m)?.[1]);
     if(!p){stable=null;return release('waiting-full-route');}
-    const proxy=network.proxyState(stateFile);
-    if(!proxy?.systemProxy || proxy.applied?.status!=='configured' ||
-        digest(proxy.applied.bindings||[])!==digest(snapshot.bindings))return release('waiting-rules');
+    const peer=network.proxyState(stateFile);
+    const backend=peer?.bridge?'bridge':'standalone';
+    const port=verge.systemPort(system('/usr/sbin/scutil',['--proxy']));
+    if(!port)return release('waiting-system-proxy');
+    if(peer?.bridge && (!peer.systemProxy || peer.port!==port || peer.applied?.status!=='configured' ||
+        digest(peer.applied.bindings||[])!==digest(snapshot.bindings) ||
+        (peer.fingerprint!==undefined&&peer.fingerprint!==digest([snapshot.bindings,snapshot.hosts,snapshot.dnsOnly]))))return release('waiting-rules');
+    p.key=digest([p.key,backend,port,snapshot.hosts,snapshot.dnsOnly]);
     if(read(file('failed'),{}).key===p.key)return release('paused-after-failure');
     const old=owner();
     if(old && old.key!==p.key){stable=null;return release('network-changed');}
@@ -103,22 +98,33 @@ function create({root,stateFile,write,read}, deps={}) {
     }
     const client=connect();
     const cfg=await client.inspect();
+    const meta={backend,port,...p.link,ruijie:p.rg,count:p.addresses.length};
+    if(old && old.root!==client.ctx.root)return record('client-changed');
+
     if(old?.pending){write(file('failed'),{key:p.key,info:{stage:'interrupted'}});return release('paused-after-failure');}
     if(old && old.key===p.key && owns(cfg,old) && scopeReady(root,p.link)) {
       write(file('lease'),'1');
-      return record('active',{...p.link,ruijie:p.rg,tun:cfg.tun.device,count:p.addresses.length});
+      return record('active',{...meta,tun:cfg.tun.device});
     }
     if(owner())await withdraw();
     const current=await client.inspect();
     if(current.tun?.enable || current.sniffing || client.ctx.config.tun?.enable ||
-       current['mixed-port']!==proxy.port || current.mode!==client.ctx.config.mode)
+       current['mixed-port']!==port || current.mode!=='rule' || current.mode!==client.ctx.config.mode ||
+       client.ctx.config['mixed-port']!==port)
       return release('user-config');
-    const next=candidate(client.ctx.config,p);
+    const tun=candidate(client.ctx.config,p);
+    const next=peer?.bridge?tun:overlay(tun,snapshot);
     write(file('lease'),'1');
     if(!scopeReady(root,p.link))return record('waiting-scope',{...p.link});
-    if(!await probe(proxy.port))return release('waiting-network');
-    if(!enabled() || currentVPN().ruijie.device!==p.rg || !scopeReady(root,p.link))return release('network-changed');
-    const saved={pending:true,when:Date.now(),key:p.key,root:client.ctx.root,hash:fingerprint(p.addresses),port:proxy.port,
+    if(!await probe(port))return release('waiting-network');
+    const latest=currentVPN();
+    if(!enabled() || snapshot.bindings.some(b=>latest[b.via]?.device!==b.device) ||
+       verge.systemPort(system('/usr/sbin/scutil',['--proxy']))!==port || !scopeReady(root,p.link))
+      return release('network-changed');
+    const latestPeer=network.proxyState(stateFile);
+    if(!!latestPeer?.bridge!==!!peer?.bridge ||
+       (peer?.bridge && digest(latestPeer)!==digest(peer)))return release('waiting-rules');
+    const saved={pending:true,backend,when:Date.now(),key:p.key,root:client.ctx.root,hash:fingerprint(p.addresses),port,
       bindings:digest([snapshot.bindings,snapshot.hosts,snapshot.dnsOnly])};
     record('applying');
     write(file('owner'),saved);
@@ -134,17 +140,29 @@ function create({root,stateFile,write,read}, deps={}) {
         throw Error('No matching TUN');
       const ok=async()=>{
         info.stage='health';
-        info.checks=await Promise.all([probe(proxy.port),probe(proxy.port,true)]);
+        info.checks=await Promise.all([probe(port),probe(port,true)]);
         return info.checks.every(Boolean);
       };
       if(!await ok()&&!await ok())throw Error('Connectivity failed');
-      if(!enabled()||currentVPN().ruijie.device!==p.rg)return release('waiting-ruijie');
+      const after=currentVPN();
+      if(!enabled() || snapshot.bindings.some(b=>after[b.via]?.device!==b.device))return release('network-changed');
       write(file('owner'),{...saved,pending:false});
-      record('active',{...p.link,ruijie:p.rg,tun:applied.tun.device,count:p.addresses.length});
+      record('active',{...meta,tun:applied.tun.device});
     }catch {
       write(file('failed'),{key:p.key,info});
       await release('paused-after-failure');
     }
+  }
+  async function standaloneState(snapshot) {
+    const status=state(),saved=owner();
+    if(!enabled()||status.phase!=='active'||saved?.backend!=='standalone'||saved.pending||
+       saved.bindings!==digest([snapshot.bindings,snapshot.hosts,snapshot.dnsOnly]))return null;
+    const client=connect();
+    const current=await client.inspect();
+    if(client.ctx.root!==saved.root||!owns(current,saved))return null;
+    return {port:saved.port,tun:{enabled:true,device:current.tun.device},
+      systemProxy:verge.systemPort(system('/usr/sbin/scutil',['--proxy']))===saved.port,
+      applied:{status:'configured',bindings:snapshot.bindings}};
   }
   async function command(op) {
     if(op==='status') {
@@ -153,7 +171,6 @@ function create({root,stateFile,write,read}, deps={}) {
     }
     if(!['on','off','remove'].includes(op))throw Error('vpn tun on|off|status|remove');
     if(op==='on') {
-      if(!fs.existsSync(routerPath))throw Error('请先安装同级 Clash Smart Routing');
       scope.configure(root,true);
       drop('failed');
       write(file('enabled'),'1');
@@ -165,6 +182,6 @@ function create({root,stateFile,write,read}, deps={}) {
     if(op==='remove')scope.configure(root,false);
     return op==='remove'?'已移除系统分流助手':'已关闭自动分流';
   }
-  return {before,tick,command,state,release,enabled,owner,record};
+  return {before,tick,standaloneState,command,state,release,enabled,owner,record};
 }
 module.exports={create,healthy};

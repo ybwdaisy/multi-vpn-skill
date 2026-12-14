@@ -115,9 +115,11 @@ function origin(text) {
 function proxyState(file) {
   try {
     const state = JSON.parse(fs.readFileSync(file,'utf8'));
-    if (state.phase === 'ready' && Date.now()-Date.parse(state.updatedAt) < 60000 &&
+    if (state.phase === 'ready' && Math.abs(Date.now()-Date.parse(state.updatedAt)) < 60000 &&
         state.selection?.client === 'verge' && Number.isInteger(state.ports?.http)) {
-      return {port:state.ports.http,tun:state.tun,systemProxy:state.systemProxy?.matches,applied:state.vpnIntranet};
+      return {bridge:state.multiVpnBridge?.version===1 || Array.isArray(state.vpnIntranet?.bindings),
+        fingerprint:state.multiVpnBridge?.fingerprint,port:state.ports.http,tun:state.tun,
+        systemProxy:state.systemProxy?.matches,applied:state.vpnIntranet};
     }
   } catch {}
   return null;

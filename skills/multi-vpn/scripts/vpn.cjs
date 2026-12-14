@@ -264,7 +264,7 @@ async function main(args) {
   const json = args.includes('--json');
   const live = devices();
   const snapshot = network.build(read(settingsFile,network.importLegacy({})),live);
-  const proxy = network.proxyState(stateFile);
+  const proxy = await split.standaloneState(snapshot).catch(()=>null) || network.proxyState(stateFile);
   if (action === 'doctor') {
     const targets = args.filter(a=>a!=='--json');
     if (targets.length !== 1) throw Error('vpn doctor <hostname or origin>');
@@ -286,7 +286,7 @@ async function main(args) {
     lines.push('规则快照 '+(current?'已同步':'未同步'));
     if (proxy) lines.push('Clash 规则 '+(proxy.applied?.status || '等待接管'));
     const t=split.state();
-    if(split.enabled()||split.owner())lines.push('锐捷自动分流 '+t.phase+(t.tun?' · '+t.tun+' → '+t.device+' · 网关 '+t.gateway:''));
+    if(split.enabled()||split.owner())lines.push('锐捷自动分流 '+t.phase+(t.backend?' · '+t.backend:'')+(t.tun?' · '+t.tun+' → '+t.device+' · 网关 '+t.gateway:''));
     for (const warning of conflicts) lines.push('重叠路由 '+warning);
     lines.unshift(...Object.entries(live).map(([key,v])=>key+' '+v.state+' '+(v.device || '')));
     lines.push(proxy ? 'Verge '+proxy.port+' · TUN '+(proxy.tun?.enabled?'开':'关')+' · 系统代理 '+(proxy.systemProxy?'开':'未就绪') : '系统原生路由');
