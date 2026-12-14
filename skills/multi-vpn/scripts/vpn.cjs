@@ -1,0 +1,259 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const cp = require('node:child_process');
+const network = require('./network.cjs');
+const home = os.homedir();
+const config = process.env.XDG_CONFIG_HOME || path.join(home,'.config');
+const root = process.env.MULTI_VPN_HOME || path.join(config,'multi-vpn');
+const proxyRoot = process.env.PROXY_HOME || path.join(config,'proxy');
+const settingsFile = path.join(root,'settings.json');
+const routesFile = path.join(root,'routes.json');
+const legacyFile = path.join(proxyRoot,'settings.json');
+const stateFile = path.join(proxyRoot,'runtime.json');
+const label = 'io.github.ybwdaisy.multi-vpn';
+const agent = path.join(home,'Library/LaunchAgents',label+'.plist');
+const bin = path.join(home,'.local/bin/vpn');
+const domain = 'gui/'+process.getuid();
+const devices = network.discover;
+
+function read(file, fallback) {
+  try {return JSON.parse(fs.readFileSync(file,'utf8'));}
+  catch (e) {if (e.code === 'ENOENT' && fallback !== undefined) return fallback; throw e;}
+}
+
+function write(file, data, mode = 0o600) {
+  fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+  const tmp = file+'.'+process.pid+'.tmp';
+  try {
+    fs.writeFileSync(tmp, typeof data === 'string' ? data : JSON.stringify(data,null,2)+'\n',{mode,flag:'wx'});
+    fs.renameSync(tmp,file);
+  } finally {fs.rmSync(tmp,{force:true});}
+}
+
+function locked(work) {
+  fs.mkdirSync(root,{recursive:true,mode:0o700});
+  const lock = path.join(root,'edit.lock');
+  try {fs.writeFileSync(lock,String(process.pid),{flag:'wx',mode:0o600});}
+  catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    const pid = Number(fs.readFileSync(lock,'utf8'));
+    try {process.kill(pid,0);} catch (e) {
+      if (e.code !== 'ESRCH') throw e;
+      fs.unlinkSync(lock);
+      return locked(work);
+    }
+    throw Error('配置正在更新，请稍后重试');
+  }
+  try {return work();} finally {fs.unlinkSync(lock);}
+}
+
+function refresh() {
+  return locked(() => {
+    const current = read(settingsFile);
+    const snapshot = network.build(current,devices());
+    write(routesFile,snapshot);
+    return snapshot;
+  });
+}
+
+function edit(action, args) {
+  const zone = network.suffix(args.shift());
+  const options = {};
+  while (args.length) {
+    const key = args.shift();
+    if (key === '--dns-only') options.dnsOnly = true;
+    else if (action === 'add' && ['--via','--probe','--dns'].includes(key) && args.length)
+      options[key.slice(2)] = args.shift();
+    else throw Error('未知参数或缺少参数值');
+  }
+  if (options.dnsOnly && Object.keys(options).length > 1) throw Error('--dns-only 单独使用');
+  return locked(() => {
+    const cfg = read(settingsFile);
+    const live = devices();
+    const binding = cfg.bindings.find(b => b.zone === zone);
+    if (options.dnsOnly) {
+      cfg.dnsOnly = cfg.dnsOnly.filter(x => x !== zone);
+      if (action === 'add') cfg.dnsOnly.push(zone);
+    } else if (action === 'remove') {
+      cfg.bindings = cfg.bindings.filter(b => b.zone !== zone);
+    } else {
+      let via = options.via || binding?.via;
+      if (options.probe || !via) {
+        if (!options.probe && zone.startsWith('.')) throw Error('子域规则请指定 --via 或 --probe <内网主机>');
+        const host = network.origin(options.probe || zone).hostname;
+        if (!network.matches(host,zone)) throw Error('探测主机超出后缀范围');
+        const found = network.infer(network.routes(host),live);
+        if (via && via !== found) throw Error('实际路由与指定 VPN 不符');
+        via = found;
+      }
+      if (binding && binding.via !== via) throw Error('已有其他绑定，请先移除');
+      const next = {zone,via};
+      if (options.dns) next.dns = options.dns;
+      if (!binding) cfg.bindings.push(next);
+      else Object.assign(binding,next);
+    }
+    const snapshot = network.build(cfg,live);
+    write(settingsFile,cfg);
+    write(routesFile,snapshot);
+    return action+' '+zone;
+  });
+}
+
+function launch(...args) {
+  return cp.spawnSync('/bin/launchctl',args,{encoding:'utf8',timeout:7000});
+}
+
+function installAgent() {
+  const xml = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+  const values = [process.execPath,__filename,'watch'].map(value => '<string>'+xml(value)+'</string>').join('');
+  const plist = '<plist version="1.0"><dict><key>Label</key><string>'+label+'</string>'+
+    '<key>ProgramArguments</key><array>'+values+'</array><key>KeepAlive</key><true/>'+
+    '<key>EnvironmentVariables</key><dict><key>MULTI_VPN_HOME</key><string>'+xml(root)+'</string></dict>'+
+    '<key>ThrottleInterval</key><integer>10</integer></dict></plist>';
+  if (fs.existsSync(agent) && !fs.readFileSync(agent,'utf8').includes('<string>'+label+'</string>'))
+    throw Error('启动项名称冲突');
+  stopAgent();
+  write(agent,plist);
+  if (launch('bootstrap',domain,agent).status !== 0) throw Error('无法加载 Multi VPN 后台');
+}
+
+function stopAgent() {
+  if (launch('print',domain+'/'+label).status === 0 && launch('bootout',domain+'/'+label).status !== 0)
+    throw Error('后台未能停止');
+}
+
+function wrapper() {
+  const quote = str => "'"+str.replaceAll("'","'\\''")+"'";
+  return '#!/bin/sh\n# Managed by multi-vpn-skill\nexec '+quote(process.execPath)+' '+quote(__filename)+' "$@"\n';
+}
+
+function ownedBin() {
+  return fs.existsSync(bin) && fs.lstatSync(bin).isFile() &&
+    fs.readFileSync(bin,'utf8').startsWith('#!/bin/sh\n# Managed by multi-vpn-skill\n');
+}
+
+async function setup(args) {
+  const verify = args[0] === '--verify' && args.length === 2 ? network.origin(args[1]).origin : null;
+  if (args.length && !verify) throw Error('vpn setup [--verify <HTTP(S) origin>]');
+  if (fs.existsSync(bin) && !ownedBin()) throw Error('~/.local/bin/vpn 已被占用');
+  const existing = fs.existsSync(settingsFile);
+  const cfg = existing ? read(settingsFile) : network.importLegacy(read(legacyFile,{}));
+  if (fs.existsSync(agent) && !fs.readFileSync(agent,'utf8').includes('<string>'+label+'</string>'))
+    throw Error('启动项名称冲突');
+  const snapshot = network.build(cfg,devices());
+  const previous = network.proxyState(stateFile);
+  const migrating = !existing && previous && cfg.bindings.length;
+  if (migrating && !verify) throw Error('迁移已有内网需要 vpn setup --verify <可用的内网地址>');
+  if (verify) {
+    const before = network.diagnose(verify,snapshot,null);
+    if (!before.binding || !/^[23]\d\d$|^40[13]$/.test(before.system)) throw Error('原生 VPN 路由或服务预检失败');
+  }
+  const backup = path.join(root,'backups',String(Date.now()));
+  const files = [bin,agent,settingsFile,routesFile];
+  const wasRunning = launch('print',domain+'/'+label).status === 0;
+  const saved = new Map();
+  for (const file of [...files,legacyFile]) {
+    if (!fs.existsSync(file)) continue;
+    saved.set(file,fs.readFileSync(file,'utf8'));
+    write(path.join(backup,file === legacyFile ? 'proxy-settings.json' : path.basename(file)),saved.get(file));
+  }
+  try {
+    write(bin,wrapper(),0o755);
+    write(settingsFile,cfg);
+    write(routesFile,snapshot);
+    installAgent();
+    if (verify && previous) {
+      const end = Date.now()+45000;
+      while (Date.now()<end) {
+        const proxy = network.proxyState(stateFile);
+        if (proxy?.applied?.status === 'configured' && proxy.applied.bindings &&
+            JSON.stringify(proxy.applied.bindings) === JSON.stringify(snapshot.bindings)) {
+          const after = network.diagnose(verify,snapshot,proxy);
+          if (/^[23]\d\d$|^40[13]$/.test(after.throughProxy)) return '迁移和内网连通性已验证';
+          break;
+        }
+        await new Promise(resolve=>setTimeout(resolve,1000));
+      }
+      throw Error('Clash 未确认接管或内网探测失败，请检查兼容版本');
+    }
+    return '已安装 Multi VPN，运行 vpn status 查看';
+  } catch (e) {
+    stopAgent();
+    for (const file of files) {
+      if (saved.has(file)) write(file,saved.get(file),file === bin ? 0o755 : 0o600);
+      else fs.rmSync(file,{force:true});
+    }
+    if (wasRunning && launch('bootstrap',domain,agent).status !== 0) throw Error('需要重新加载原 Multi VPN 后台');
+    throw e;
+  }
+}
+
+function watch() {
+  function sync() {
+    try {refresh();}
+    catch (error) {console.error(new Date().toISOString(),error.code || 'refresh failed');}
+  }
+  sync();
+  setInterval(sync,15000);
+  const child = cp.spawn('/usr/sbin/scutil',[],{stdio:['pipe','pipe','ignore']});
+  child.stdin.on('error',()=>{});
+  child.stdin.write('n.add State:/Network/Service/.*/(IPv4|IPv6|DNS) pattern\nn.watch\n');
+  let timer;
+  child.stdout.on('data',()=>{clearTimeout(timer);timer=setTimeout(sync,350);});
+  child.on('error',()=>{});
+  process.on('SIGTERM',()=>{child.kill();process.exit(0);});
+}
+
+async function main(args) {
+  const action = args.shift() || 'status';
+  if (['help','--help','-h'].includes(action))
+    return 'vpn setup [--verify <url>] | list | status | doctor <url> | add <zone> [--via openvpn|ruijie|tailscale] [--probe host] [--dns ip] | remove <zone> | uninstall';
+  if (process.platform !== 'darwin') throw Error('Requires macOS');
+  if (action === 'setup') return setup(args);
+  if (action === 'watch') return watch();
+  if (action === 'uninstall') {
+    if (!ownedBin()) throw Error('未找到本工具管理的 vpn');
+    stopAgent();
+    for (const file of [agent,bin,routesFile]) fs.rmSync(file,{force:true});
+    return '已停用，保留本地设置和备份。Clash 将恢复旧版内网配置。';
+  }
+  if (['add','remove'].includes(action)) return edit(action,args);
+  const json = args.includes('--json');
+  const live = devices();
+  const snapshot = network.build(read(settingsFile,network.importLegacy({})),live);
+  const proxy = network.proxyState(stateFile);
+  if (action === 'doctor') {
+    const targets = args.filter(a=>a!=='--json');
+    if (targets.length !== 1) throw Error('vpn doctor <hostname or origin>');
+    const report = network.diagnose(targets[0],snapshot,proxy);
+    if (json) return report;
+    return [report.target,'预期出口 '+(report.binding?.via || '系统默认')+' '+(report.binding?.device || ''),
+      ...report.answers.map(a=>a.ip+' → '+a.device),'系统 HTTP '+report.system+' · Clash HTTP '+report.throughProxy,...report.warnings].join('\n');
+  }
+  if (!['list','status'].includes(action)) throw Error('运行 vpn help 查看用法');
+  const {bindings,dnsOnly} = snapshot;
+  const conflicts = action === 'status' ? network.overlaps(live) : [];
+  const last = read(routesFile,null);
+  const current = !!last && Math.abs(Date.now()-last.generatedAt) <= 45000 &&
+    JSON.stringify(bindings) === JSON.stringify(last.bindings);
+  if (json) return {bindings,dnsOnly,live,proxy,installed:ownedBin(),current,conflicts};
+  const lines = bindings.map(b=>b.zone+' → '+b.via+' · '+(b.device || '不可用'));
+  lines.push(...dnsOnly.map(zone=>zone+' · 仅真实 DNS'));
+  if (action === 'status') {
+    lines.push('规则快照 '+(current?'已同步':'未同步'));
+    if (proxy) lines.push('Clash 规则 '+(proxy.applied?.status || '等待接管'));
+    for (const warning of conflicts) lines.push('重叠路由 '+warning);
+    lines.unshift(...Object.entries(live).map(([key,v])=>key+' '+v.state+' '+(v.device || '')));
+    lines.push(proxy ? 'Verge '+proxy.port+' · TUN '+(proxy.tun?.enabled?'开':'关')+' · 系统代理 '+(proxy.systemProxy?'开':'未就绪') : '系统原生路由');
+    if (proxy && live.tailscale.device && !proxy.systemProxy) lines.push('Tailscale 共存时请启用 Verge 系统代理');
+  }
+  return lines.join('\n') || '暂无规则';
+}
+if (require.main === module) main(process.argv.slice(2)).then(value=>{
+  if (value !== undefined) console.log(typeof value === 'string' ? value : JSON.stringify(value,null,2));
+}).catch(error=>{console.error(error.message);process.exitCode=1;});
+module.exports = {edit,refresh,main};

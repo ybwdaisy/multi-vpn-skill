@@ -1,0 +1,7 @@
+{
+  "name": "multi-vpn-skill",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {"node": ">=18"},
+  "dependencies": {"smol-toml": "1.6.0"}
+}
