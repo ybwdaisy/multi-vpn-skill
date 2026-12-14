@@ -19,6 +19,7 @@ const agent = path.join(home,'Library/LaunchAgents',label+'.plist');
 const bin = path.join(home,'.local/bin/vpn');
 const domain = 'gui/'+process.getuid();
 const devices = network.discover;
+const split = require('./ruijie.cjs').create({root,stateFile,write,read});
 
 function read(file, fallback) {
   try {return JSON.parse(fs.readFileSync(file,'utf8'));}
@@ -193,30 +194,68 @@ async function setup(args) {
 }
 
 function watch() {
-  function sync() {
-    try {refresh();}
-    catch (error) {console.error(new Date().toISOString(),error.code || 'refresh failed');}
+  let busy=false,rerun=false,stopping=false,fast;
+  async function sync() {
+    if(stopping)return;
+    if(busy){rerun=true;return;}
+    busy=true;
+    try {
+      const current=read(settingsFile);
+      const live=devices();
+      const snapshot=network.build(current,live);
+      let restoreError;
+      try {await split.before(snapshot,live);}catch(e){restoreError=e;}
+      locked(()=>{
+        if(JSON.stringify(read(settingsFile))!==JSON.stringify(current))throw Error('settings changed');
+        write(routesFile,snapshot);
+      });
+      if(restoreError)throw restoreError;
+      await split.tick(snapshot,live);
+      clearTimeout(fast);
+      if(['waiting-rules','waiting-scope','network-changed','settling'].includes(split.state().phase)&&
+         split.enabled() && live.ruijie.device)fast=setTimeout(sync,3000);
+    } catch(error) {
+      console.error(new Date().toISOString(),error.code||'refresh failed');
+      if(split.enabled()||split.owner()){
+        try {await split.release('retry');}catch{split.record('restore-pending');}
+      }
+    } finally {
+      busy=false;
+      if(rerun){rerun=false;setTimeout(sync,400);}
+    }
   }
   sync();
   setInterval(sync,15000);
+  const changes=fs.watch(root,(_,name)=>{
+    if(name==='tun.enabled'||name==='settings.json')sync();
+  });
+  changes.on('error',()=>{});
   const child = cp.spawn('/usr/sbin/scutil',[],{stdio:['pipe','pipe','ignore']});
   child.stdin.on('error',()=>{});
   child.stdin.write('n.add State:/Network/Service/.*/(IPv4|IPv6|DNS) pattern\nn.watch\n');
   let timer;
   child.stdout.on('data',()=>{clearTimeout(timer);timer=setTimeout(sync,350);});
   child.on('error',()=>{});
-  process.on('SIGTERM',()=>{child.kill();process.exit(0);});
+  process.once('SIGTERM',async()=>{
+    stopping=true;
+    child.kill();
+    changes.close();
+    while(busy)await new Promise(r=>setTimeout(r,100));
+    try {await split.release('stopped');} finally {process.exit(0);}
+  });
 }
 
 async function main(args) {
   const action = args.shift() || 'status';
   if (['help','--help','-h'].includes(action))
-    return 'vpn setup [--verify <url>] | list | status | doctor <url> | add <zone> [--via openvpn|ruijie|tailscale] [--probe host] [--dns ip] | remove <zone> | uninstall';
+    return 'vpn setup [--verify <url>] | list | status | doctor <url> | add <zone> [--via openvpn|ruijie|tailscale] [--probe host] [--dns ip] | remove <zone> | tun on|off|status|remove | uninstall';
   if (process.platform !== 'darwin') throw Error('Requires macOS');
   if (action === 'setup') return setup(args);
   if (action === 'watch') return watch();
+  if (action === 'tun' && args.length<=1) return split.command(args[0]||'status');
   if (action === 'uninstall') {
     if (!ownedBin()) throw Error('未找到本工具管理的 vpn');
+    if(split.enabled()||split.owner()||fs.existsSync('/Library/LaunchDaemons/io.github.ybwdaisy.multi-vpn.scope.'+process.getuid()+'.plist')) await split.command('remove');
     stopAgent();
     for (const file of [agent,bin,routesFile]) fs.rmSync(file,{force:true});
     return '已停用，保留本地设置和备份。Clash 将恢复旧版内网配置。';
@@ -240,12 +279,14 @@ async function main(args) {
   const last = read(routesFile,null);
   const current = !!last && Math.abs(Date.now()-last.generatedAt) <= 45000 &&
     JSON.stringify(bindings) === JSON.stringify(last.bindings);
-  if (json) return {bindings,dnsOnly,live,proxy,installed:ownedBin(),current,conflicts};
+  if (json) return {bindings,dnsOnly,live,proxy,split:await split.command('status'),installed:ownedBin(),current,conflicts};
   const lines = bindings.map(b=>b.zone+' → '+b.via+' · '+(b.device || '不可用'));
   lines.push(...dnsOnly.map(zone=>zone+' · 仅真实 DNS'));
   if (action === 'status') {
     lines.push('规则快照 '+(current?'已同步':'未同步'));
     if (proxy) lines.push('Clash 规则 '+(proxy.applied?.status || '等待接管'));
+    const t=split.state();
+    if(split.enabled()||split.owner())lines.push('锐捷自动分流 '+t.phase+(t.tun?' · '+t.tun+' → '+t.device+' · 网关 '+t.gateway:''));
     for (const warning of conflicts) lines.push('重叠路由 '+warning);
     lines.unshift(...Object.entries(live).map(([key,v])=>key+' '+v.state+' '+(v.device || '')));
     lines.push(proxy ? 'Verge '+proxy.port+' · TUN '+(proxy.tun?.enabled?'开':'关')+' · 系统代理 '+(proxy.systemProxy?'开':'未就绪') : '系统原生路由');
