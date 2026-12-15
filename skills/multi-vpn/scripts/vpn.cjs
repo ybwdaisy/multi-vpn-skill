@@ -280,7 +280,7 @@ async function main(args) {
   const current = !!last && Math.abs(Date.now()-last.generatedAt) <= 45000 &&
     JSON.stringify(bindings) === JSON.stringify(last.bindings);
   if (json) return {bindings,dnsOnly,live,proxy,split:await split.command('status'),installed:ownedBin(),current,conflicts};
-  const lines = bindings.map(b=>b.zone+' → '+b.via+' · '+(b.device || '不可用'));
+  const lines = bindings.map(b=>b.zone+' → '+b.via+' · '+(b.device || (b.offline ? '已断开' : '不可用')));
   lines.push(...dnsOnly.map(zone=>zone+' · 仅真实 DNS'));
   if (action === 'status') {
     lines.push('规则快照 '+(current?'已同步':'未同步'));

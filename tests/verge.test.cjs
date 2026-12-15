@@ -64,3 +64,12 @@ test('loopback controller works with only stock YAML, rejects races and does not
   await assert.rejects(api.reload(api.ctx.config),/changed/);
   assert.equal(writes,1);
 });
+test('standalone offline public child can pass the connected parent',()=>{
+ const data=structuredClone(fixture);
+ data.bindings[0].offline=true;
+ const out=overlay(config,data);
+ const providers=out['rule-providers'];
+ assert.match(providers['multi-vpn-zone-0'].payload[0],/IP-CIDR,172\.16\.0\.0\/12/);
+ assert.match(providers['multi-vpn-zone-1'].payload[0],/NOT,\(\(AND,/);
+ assert.equal(out.rules.at(-1),'MATCH,main');
+});

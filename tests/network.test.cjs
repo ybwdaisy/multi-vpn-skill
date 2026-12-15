@@ -58,3 +58,10 @@ test('migration contains only validated mappings, never frpc credentials or loca
   assert(!JSON.stringify(snapshot).includes(dir));
   assert(!JSON.stringify(snapshot).includes('fixture-only'));
 });
+test('only confirmed disconnects advertise public fallback',()=>{
+ const state=fixture({});
+ const offline=n.build(cfg,state);
+ assert(offline.bindings.every(b=>b.offline===true));
+ state.ruijie.state='ambiguous';
+ assert(!n.build(cfg,state).bindings.find(b=>b.via==='ruijie').offline);
+});

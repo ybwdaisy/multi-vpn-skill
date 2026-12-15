@@ -1,6 +1,34 @@
 'use strict';
 // Only used in the standalone, explicitly enabled Ruijie runtime. The snapshot
 // was normalized by network.build; more-specific suffixes precede broader ones.
+  // A VPN suffix may include public sites. Only a fresh, unambiguous
+  // disconnect can fall through, and only for a resolved public destination.
+  function vpnProviderFor(bindings, index) {
+    var b = bindings[index], zone = b.zone, apex = zone.replace(/^\./, "");
+    var conditions = ["DOMAIN-SUFFIX," + apex];
+    if (zone !== apex) conditions.push("NOT,((DOMAIN," + apex + "))");
+    // A disconnected child must not be picked up by a broader VPN.
+    bindings.slice(0, index).forEach(function (child) {
+      var name = child.zone.replace(/^\./, "");
+      if (child.device || !child.offline || !(name === apex || name.endsWith("." + apex))) return;
+      if (child.zone === name) conditions.push("NOT,((DOMAIN-SUFFIX," + name + "))");
+      else conditions.push("NOT,((AND,((DOMAIN-SUFFIX," + name + "),(NOT,((DOMAIN," + name + "))))))");
+    });
+    if (!b.device && b.offline) {
+      var reserved = ["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16",
+        "172.16.0.0/12","192.0.0.0/24","192.0.2.0/24","192.168.0.0/16","198.18.0.0/15",
+        "198.51.100.0/24","203.0.113.0/24","224.0.0.0/3","2001:db8::/32","2002::/16"];
+      var deny = reserved.map(function (cidr) {
+        return (cidr.indexOf(":") < 0 ? "IP-CIDR," : "IP-CIDR6,") + cidr;
+      });
+      // Unresolved names, ULA, link-local, loopback and other non-global IPv6.
+      deny.push("NOT,((OR,((IP-CIDR,0.0.0.0/0),(IP-CIDR6,2000::/3))))");
+      conditions.push("OR,((" + deny.join("),(") + "))");
+    } else if (conditions.length === (zone === apex ? 1 : 2)) {
+      return {type:"inline", behavior:"domain", payload:[zone === apex ? "+." + zone : zone]};
+    }
+    return {type:"inline", behavior:"classical", payload:["AND,((" + conditions.join("),(") + "))"]};
+  }
 function overlay(input,{bindings,hosts,dnsOnly}) {
   const config=structuredClone(input);
   const names=new Set([...(config.proxies||[]),...(config['proxy-groups']||[])].map(x=>x.name));
@@ -14,7 +42,7 @@ function overlay(input,{bindings,hosts,dnsOnly}) {
   const rules=bindings.map(({zone,device,via,dns:resolver},i)=>{
     const domain=pattern(zone),key='multi-vpn-zone-'+i;
     if(Object.hasOwn(providers,key))throw Error('Conflicting rule provider');
-    providers[key]={type:'inline',behavior:'domain',payload:[domain]};
+    providers[key]=vpnProviderFor(bindings,i);
     filters.add(domain);
     let target='REJECT';
     if(device) {

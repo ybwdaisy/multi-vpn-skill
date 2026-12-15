@@ -53,7 +53,7 @@ vpn status
 vpn tun status
 ```
 
-- `active · standalone` 表示 Multi VPN 已通过本机控制接口，在内核中临时加载公司域名规则和 TUN。按最长后缀优先，已断开的绑定命中 REJECT。退出分流后恢复最新的 Verge 文件配置。订阅、节点、系统代理绕过和终端环境均保持原样。
+- `active · standalone` 表示 Multi VPN 已通过本机控制接口，在内核中临时加载公司域名规则和 TUN。按最长后缀优先，已断开的绑定仅拦截内网、保留地址及无法解析的请求，公网地址继续匹配后续规则。退出分流后恢复最新的 Verge 文件配置。订阅、节点、系统代理绕过和终端环境均保持原样。
 - `active · bridge` 表示兼容的 Clash 管理器已经核对公司规则，Multi VPN 仅叠加临时 TUN。两个工具通过当前用户的本地快照协作，管理器加入或退出时先撤销旧的临时配置。
 - `waiting-system-proxy` 先检查 Verge 的 HTTP 和 HTTPS 系统代理是否均指向本机混合端口。`waiting-rules` 等待管理器确认当前绑定。`user-config` 请检查手动 TUN、自定义嗅探、模式和端口。客户端开关与内核不一致时也会暂停，不自动覆盖手动配置。
 - 首次启用需管理员确认，安装当前用户专用的系统助手 `/Library/LaunchDaemons/io.github.ybwdaisy.multi-vpn.scope.<uid>.plist`。它只管理物理网卡的四条接口作用域路由，不执行用户目录的脚本。默认安装不会启用。
@@ -69,7 +69,7 @@ vpn tun status
 
 单装且未进入锐捷自动分流时，macOS 和 VPN 客户端负责实际路由。工具读取系统服务和路由，诊断前缀冲突。网关没有下发目标网段时需先解决客户端接入问题。
 
-与 Clash Smart Routing 同时使用时，后台通过系统网络事件和 15 秒兜底检查更新私有的 `~/.config/multi-vpn/routes.json`。Clash Skill 负责应用规则并排除 Fake-IP。断开、接口不明确或心跳超过 45 秒时，下一次成功同步会拒绝相应的 Clash 请求。已有系统代理绕过项、NO_PROXY、已有连接和绕过 Clash 的应用仍受系统路由控制。Tailscale 与 Verge 共用时建议开启系统代理。
+与 Clash Smart Routing 同时使用时，后台通过系统网络事件和 15 秒兜底检查更新私有的 `~/.config/multi-vpn/routes.json`。Clash Skill 负责应用规则并排除 Fake-IP。两边都更新后，VPN 明确断开时，解析到公网地址的子域仍按常规规则分流，内网、保留地址和无法解析的请求会被拒绝。接口不明确、快照超过 45 秒或旧版未标记断开时，下一次成功同步会拒绝整个后缀。已有系统代理绕过项、NO_PROXY、已有连接和绕过 Clash 的应用仍受系统路由控制。Tailscale 与 Verge 共用时建议开启系统代理。
 
 当前以 macOS NetworkExtension 服务标识识别接口。OpenVPN Connect 和 Tailscale 已实机识别。锐捷与 Clash Verge、OpenVPN、Tailscale 已在同一台 Mac 上联测，首次部署请用 `vpn status` 和真实 Git 站点核验。多个同类 VPN 或同名重叠网段需要核对实际路由。
 
