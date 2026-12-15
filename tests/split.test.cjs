@@ -85,10 +85,12 @@ function session(t,options={}) {
   const write=(f,x)=>fs.writeFileSync(f,JSON.stringify(x));
   const read=(f,d)=>fs.existsSync(f)?JSON.parse(fs.readFileSync(f)):d;
   const stateFile=path.join(root,'runtime.json');
-  write(stateFile,{phase:'ready',updatedAt:new Date().toISOString(),selection:{client:'verge'},
+  if(!options.solo)write(stateFile,{phase:'ready',updatedAt:new Date().toISOString(),selection:{client:'verge'},
     ports:{http:7897},systemProxy:{matches:true},vpnIntranet:{status:'configured',bindings:snap.bindings}});
   write(path.join(root,'tun.enabled'),1);
-  const base={tun:{enable:false},mode:'rule','mixed-port':7897};
+  const base={tun:{enable:!!options.manual},mode:'rule','mixed-port':7897,rules:['MATCH,main']};
+  const proxy='HTTPEnable : 1\nHTTPSEnable : 1\nHTTPPort : 7897\nHTTPSPort : 7897\nHTTPProxy : 127.0.0.1\nHTTPSProxy : 127.0.0.1';
+
   let active=base,time=0,link=route,changes=0;
   const connect=()=>({ctx:{config:base,root},inspect:async()=>active,reload:async c=>{
     changes++;
@@ -96,9 +98,9 @@ function session(t,options={}) {
     if(c.tun.enable && options.partial)active.tun['route-address']=[];
   }});
   const split=create({root,write,read,stateFile},{connect,clock:()=>time,sleep:async()=>{},currentVPN:()=>live,
-    system:bin=>bin.endsWith('route')?link:bin.endsWith('netstat')?table:dns,
+    system:(bin,args)=>args[0]==='--proxy'?(options.noProxy?'':proxy):bin.endsWith('route')?link:bin.endsWith('netstat')?table:dns,
     scopeReady:()=>true,probe:async(_,direct)=>!(options.outage&&direct)});
-  return {split,changes:()=>changes,active:()=>active.tun.enable,link:r=>{link=r;},
+  return {split,config:()=>active,stateFile,write,read,changes:()=>changes,active:()=>active.tun.enable,link:r=>{link=r;},
     tick:async()=>{time+=3000;await split.tick(snap,live);}};
 }
 test('apply once, clean on network transition, reconnect, then release on disconnect',async t=>{
@@ -135,4 +137,44 @@ test('resolver traffic follows each system route, keeps scoped zones out of defa
   const custom={enable:true,listen:'127.0.0.1:1234',nameserver:['system']};
   assert.deepEqual(candidate({dns:custom},p).dns,custom);
   assert.deepEqual(plan(live,snap,route,table,d,()=> 'utun999').resolvers,[]);
+});
+
+test('standalone on a stock profile needs no proxy manager or global script',async t=>{
+  const s=session(t,{solo:true});
+  await s.tick();await s.tick();await s.tick();
+  assert.equal(s.changes(),1);
+  assert.equal(s.split.state().backend,'standalone');
+  assert.equal(s.config().rules.at(-1),'MATCH,main');
+  assert.equal(s.config().proxies.length,2);
+  assert.deepEqual((await s.split.standaloneState(snap)).applied.bindings,snap.bindings);
+  await s.split.before(snap,{...live,ruijie:{device:null}});
+  assert.deepEqual(s.config().rules,['MATCH,main']);
+  assert.equal(s.config().proxies,undefined);
+});
+test('bridge joins or leaves without stacking a second set of rules',async t=>{
+  const s=session(t);
+  const peer=s.read(s.stateFile);
+  s.write(s.stateFile,{...peer,multiVpnBridge:{version:1,fingerprint:null}});
+  await s.tick();assert.equal(s.split.state().phase,'waiting-rules');
+  const fingerprint=require('../skills/multi-vpn/scripts/split-plan.cjs').digest([snap.bindings,snap.hosts,snap.dnsOnly]);
+  s.write(s.stateFile,{...peer,multiVpnBridge:{version:1,fingerprint}});
+  await s.tick();await s.tick();
+  assert.equal(s.split.state().backend,'bridge');
+  assert.deepEqual(s.config().rules,['MATCH,main']);
+  s.write(s.stateFile,{...peer,updatedAt:new Date(0).toISOString()});
+  await s.tick();assert(!s.active());
+  await s.tick();await s.tick();
+  assert.equal(s.split.state().backend,'standalone');
+  assert.equal(s.config().rules.length,3);
+  s.write(s.stateFile,peer);
+  await s.tick();await s.tick();await s.tick();
+  assert.equal(s.split.state().backend,'bridge');
+  assert.deepEqual(s.config().rules,['MATCH,main']);
+});
+for(const scenario of ['manual','noProxy','outage','partial'])test('standalone safeguards '+scenario,async t=>{
+  const s=session(t,{solo:true,[scenario]:true});
+  await s.tick();await s.tick();await s.tick();
+  assert.equal(s.changes(),['manual','noProxy'].includes(scenario)?0:2);
+  assert(!s.split.owner());
+  assert.deepEqual(s.config().rules,['MATCH,main']);
 });

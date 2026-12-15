@@ -100,7 +100,8 @@ function build(settings, devices, now = Date.now()) {
   const bindings = settings.bindings.map(({zone,via,dns}) => {
     if (!providers.includes(via) || suffix(zone) !== zone) throw Error('Invalid zone binding');
     if (dns !== undefined && !net.isIP(dns)) throw Error('DNS must be a literal address');
-    return {zone,via,device:devices[via].device,...(dns ? {dns} : {})};
+    return {zone,via,device:devices[via].device,...(dns ? {dns} : {}),
+      ...(devices[via].state==='disconnected' && devices[via].device===null ? {offline:true} : {})};
   }).sort((a,b) => b.zone.length-a.zone.length || a.zone.localeCompare(b.zone));
   return {version:1,generatedAt:now, bindings,dnsOnly,hosts:desiredHosts(settings.sources)};
 }
@@ -115,9 +116,11 @@ function origin(text) {
 function proxyState(file) {
   try {
     const state = JSON.parse(fs.readFileSync(file,'utf8'));
-    if (state.phase === 'ready' && Date.now()-Date.parse(state.updatedAt) < 60000 &&
+    if (state.phase === 'ready' && Math.abs(Date.now()-Date.parse(state.updatedAt)) < 60000 &&
         state.selection?.client === 'verge' && Number.isInteger(state.ports?.http)) {
-      return {port:state.ports.http,tun:state.tun,systemProxy:state.systemProxy?.matches,applied:state.vpnIntranet};
+      return {bridge:state.multiVpnBridge?.version===1 || Array.isArray(state.vpnIntranet?.bindings),
+        fingerprint:state.multiVpnBridge?.fingerprint,port:state.ports.http,tun:state.tun,
+        systemProxy:state.systemProxy?.matches,applied:state.vpnIntranet};
     }
   } catch {}
   return null;
@@ -133,7 +136,9 @@ function diagnose(input, snapshot, proxy) {
   if (binding && proxy && !proxy.applied?.bindings?.some(b => b.zone === binding.zone && b.device === expected))
     warnings.push('Clash 尚未确认当前 VPN 绑定');
   if (!answers.length) warnings.push('系统 DNS 无结果');
-  if (binding && !expected) warnings.push('对应 VPN 未连接或无法唯一识别');
+  const offline = binding?.offline && proxy?.applied?.status === 'configured' &&
+    proxy.applied.bindings?.some(b => b.zone === binding.zone && b.offline && !b.device);
+  if (binding && !expected) warnings.push(offline ? 'VPN 已断开，公网按原规则，内网阻止' : '对应 VPN 未连接或无法唯一识别');
   if (expected && answers.some(a => a.device !== expected)) warnings.push('系统路由与预期 VPN 不符');
   if (answers.some(a => /^198\.(18|19)\./.test(a.ip))) warnings.push('可能返回 Fake-IP');
   function check(port) {
@@ -143,7 +148,7 @@ function diagnose(input, snapshot, proxy) {
     } catch {return 'unavailable';}
   }
   const system = binding && (!expected || !answers.length || answers.some(a => a.device !== expected)) ? 'skipped' : check();
-  const throughProxy = proxy && (!binding || (expected && proxy.applied?.status === 'configured' &&
+  const throughProxy = proxy && (!binding || offline || (expected && proxy.applied?.status === 'configured' &&
     proxy.applied?.bindings?.some(b => b.zone === binding.zone && b.device === expected))) ? check(proxy.port) : 'skipped';
   return {target:url.origin,binding,answers,system,throughProxy,warnings};
 }
