@@ -46,6 +46,11 @@ test('loopback controller works with only stock YAML, rejects races and does not
     let data='';
     req.on('data',chunk=>{data+=chunk;});
     req.on('end',()=>{
+      if(req.method==='PATCH'){
+        assert.equal(req.url,'/configs');
+        assert.deepEqual(JSON.parse(data),{tun:{enable:true}});
+        res.writeHead(204);return res.end();
+      }
       assert.equal(req.method,'PUT');
       assert.equal(req.url,'/configs?force=false');
       assert.deepEqual(JSON.parse(JSON.parse(data).payload).rules,['MATCH,DIRECT']);
@@ -59,9 +64,11 @@ test('loopback controller works with only stock YAML, rejects races and does not
   const api=controller({locate:()=>dir,socket:()=>null});
   assert.equal((await api.inspect())['mixed-port'],1234);
   await api.reload({...api.ctx.config,rules:['MATCH,DIRECT']});
+  await api.toggle(true);
   assert.equal(fs.readFileSync(file,'utf8'),yaml);
   fs.appendFileSync(file,'mode: global\n');
   await assert.rejects(api.reload(api.ctx.config),/changed/);
+  await assert.rejects(api.toggle(true),/changed/);
   assert.equal(writes,1);
 });
 test('standalone offline public child can pass the connected parent',()=>{

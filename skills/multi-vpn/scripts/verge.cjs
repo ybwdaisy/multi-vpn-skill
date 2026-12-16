@@ -36,13 +36,13 @@ function endpoint(config,verifiedSocket) {
   return {host:match[1].startsWith('[')?'::1':'127.0.0.1',port:Number(match[2])};
 }
 
-function request(target,secret,config) {
+function request(target,secret,config,patch=false) {
   return new Promise((resolve,reject)=>{
-    const payload=config?JSON.stringify({payload:JSON.stringify(config)}):null;
+    const payload=config?JSON.stringify(patch?config:{payload:JSON.stringify(config)}):null;
     const headers=secret?{Authorization:'Bearer '+secret}:{};
     if(payload)headers['Content-Type']='application/json';
-    const req=http.request({...target,agent:false,headers,method:payload?'PUT':'GET',
-      path:payload?'/configs?force=false':'/configs'},res=>{
+    const req=http.request({...target,agent:false,headers,method:patch?'PATCH':payload?'PUT':'GET',
+      path:payload&&!patch?'/configs?force=false':'/configs'},res=>{
       let body='';
       res.setEncoding('utf8');
       res.on('data',chunk=>{body+=chunk;if(body.length>2097152)req.destroy(Error('Oversize response'));});
@@ -66,13 +66,14 @@ function controller({locate=activeRoot,socket=service.socketPath}={}) {
   const settings={...(fs.existsSync(base)?read(base):{}),...config};
   const target=endpoint(settings,socket());
   const inspect=()=>request(target,settings.secret);
-  return {ctx:{root,config},inspect,reload:async next=>{
+  const send=async (next,patch)=>{
     if(locate()!==root||JSON.stringify(read(file))!==JSON.stringify(config)||
        JSON.stringify({...(fs.existsSync(base)?read(base):{}),...config})!==JSON.stringify(settings)||
        JSON.stringify(endpoint(settings,socket()))!==JSON.stringify(target))
       throw Error('Verge changed during apply');
-    await request(target,settings.secret,next);
-  }};
+    await request(target,settings.secret,next,patch);
+  };
+  return {ctx:{root,config},inspect,reload:next=>send(next,false),toggle:enable=>send({tun:{enable}},true)};
 }
 
 module.exports={controller,activeRoot,endpoint,systemPort};

@@ -8,7 +8,8 @@ const n = require('../skills/multi-vpn/scripts/network.cjs');
 
 function fixture(providers) {
   const rows = Object.entries(providers);
-  return n.discover((_,args) => {
+  return n.discover((bin,args) => {
+    if(bin==='/usr/sbin/netstat')return rows.map(([,dev])=>'10.1/16 link#9 UCS '+dev).join('\n');
     if (args[1] === 'list') return rows.map(([id],i) =>
       '* (Connected) '+String(i).padStart(36,'0')+' VPN ('+id+')').join('\n');
     return 'Connected\n InterfaceName : '+rows[Number(args[2])][1]+'\n';
@@ -64,4 +65,23 @@ test('only confirmed disconnects advertise public fallback',()=>{
  assert(offline.bindings.every(b=>b.offline===true));
  state.ruijie.state='ambiguous';
  assert(!n.build(cfg,state).bindings.find(b=>b.via==='ruijie').offline);
+});
+test('a Ruijie default and a peer alone do not establish company routing under another TUN',()=>{
+  const placeholder=['default link#19 UCSg utun41','100.64.1.2 100.64.1.2 UH utun41',
+    '172.18.3.20 link#19 UHWIi utun41','224.0.0/4 link#19 UmCS utun41','255.255.255.255/32 link#19 UCS utun41'];
+  const probe=table=>n.discover((bin,args)=>{
+    if(bin==='/usr/sbin/netstat')return table.join('\n');
+    if(args[1]==='list')return '* (Connected) '+ '0'.repeat(36)+' VPN (cn.com.ruijie.sslvpn)';
+    return 'Connected\n InterfaceName : utun41\n';
+  });
+  const clash='128.0/1 198.18.0.1 UGSc utun20';
+  const pending=probe([...placeholder,clash]);
+  assert.equal(pending.ruijie.device,null);
+  assert.equal(pending.ruijie.state,'waiting-routes');
+  const b=n.build(cfg,pending).bindings.find(b=>b.via==='ruijie');
+  assert(!b.device && !b.offline);
+  for(const route of ['172.18/16 link#19 UCS utun41','0/1 link#19 UCS utun41','10.0.0.1 link#19 UHS utun41'])
+    assert.equal(probe([...placeholder,clash,route]).ruijie.device,'utun41');
+  assert.equal(probe(placeholder).ruijie.device,'utun41');
+  assert.equal(probe([...placeholder,'128.0/1 link#18 UCSIg utun20']).ruijie.device,'utun41');
 });
