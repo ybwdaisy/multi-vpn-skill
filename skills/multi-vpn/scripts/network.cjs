@@ -18,6 +18,22 @@ function run(file, args) {
   return execFileSync(file, args, {encoding:'utf8', timeout:3000, stdio:['ignore','pipe','pipe']});
 }
 
+// A macOS NetworkExtension can report Connected before the Ruijie app
+// authenticates. Do not publish the placeholder default as a working VPN
+// when another tunnel still owns the more-specific half defaults.
+function pendingRuijie(table, device) {
+  const rows=table.split('\n').map(row=>row.trim().split(/\s+/)).filter(row=>row.length>=4);
+  const mine=rows.filter(([,,,nic])=>nic===device);
+  if(!mine.some(([dest,,flags])=>dest==='default' && !flags.includes('I')))return false;
+  const covered=rows.some(([dest,,flags,nic])=>nic!==device && /^utun\d+$/.test(nic) &&
+    (dest==='0/1'||dest==='128.0/1') && !flags.includes('I'));
+  if(!covered)return false;
+  // Ignore host cache, point-to-point peer, multicast and broadcast rows.
+  // A routed company network or installed host route makes the VPN eligible.
+  return !mine.some(([dest,,flags])=>/^\d/.test(dest) && parseInt(dest,10)<224 &&
+    !flags.includes('W') && (!flags.includes('H') || flags.includes('S')));
+}
+
 function discover(command = run) {
   const result = Object.fromEntries(providers.map(key => [key, []]));
   const services = command('/usr/sbin/scutil', ['--nc','list']);
@@ -33,6 +49,8 @@ function discover(command = run) {
   return Object.fromEntries(providers.map(key => {
     const [device] = result[key];
     const unique = device && result[key].length === 1 && devices.filter(x => x === device).length === 1;
+    if(unique && key==='ruijie' && pendingRuijie(command('/usr/sbin/netstat',['-rn','-f','inet']),device))
+      return [key,{device:null,state:'waiting-routes',pendingDevice:device}];
     return [key, {device:unique ? device : null, state:unique ? 'connected' : result[key].length ? 'ambiguous' : 'disconnected'}];
   }));
 }

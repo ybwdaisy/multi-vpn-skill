@@ -45,22 +45,37 @@ vpn doctor http://git.office.example
 
 ## 锐捷全隧道和 Clash Verge TUN 同时使用
 
-适用于公司允许分流、锐捷占用两条 IPv4 半默认路由、Clash TUN 启动时报 `file exists` 的 Mac。单装本工具就能使用。使用标准的 `~/.config/multi-vpn`、Clash Verge 规则模式和系统代理，先关掉手动 TUN。已绑定锐捷公司后缀时只需开启一次。
+适用于公司允许分流、锐捷占用两条 IPv4 半默认路由的 Mac。先在 Multi VPN 绑定锐捷的内网后缀。保持 Verge 规则模式和系统代理开启。断开锐捷，在 Verge 界面设置虚拟网卡开关，再按需要选一项。
+
+| 需要的行为 | Verge 虚拟网卡开关 | 执行一次 | 退出锐捷后 |
+|---|---|---|---|
+| 只在锐捷连接时使用托管 TUN | 关 | `vpn tun on` | TUN 关闭 |
+| 平时也用 TUN | 开，使用标准配置 | `vpn tun always` | 恢复原来的普通 TUN |
+
+**常开模式**下，先退出锐捷，在 Verge 中打开标准 TUN 和系统代理，运行一次 `vpn tun always`。登录 RG-SSLVPN 后，私网和 VPN 专用路由优先，公网 IPv4 交给临时托管的 Clash TUN。临时按系统首选 DNS 和实际网卡解析，退出时重新加载 Verge 最新的 TUN 与 DNS 配置。常开指 Verge 的开关保持打开。切换过程中内核会重建路由，可能短暂断流。自定义 TUN 路由、嗅探或特殊 DNS 配置不适用。
+
+锐捷未连接时，工具从 macOS 读取唯一锐捷服务的 IPv4 网关。如果网关被普通 TUN 接管，工具会在内核运行时单独排除这个 `/32`，避免登录连接套进 Clash。看到 `standby` 表示网关绕过已生效。每次退出锐捷后保留这一条临时绕过，退出常开模式时撤销。不会写入订阅。若网关使用域名、IPv6 或存在多个锐捷服务，不会猜测网关。
+
+`vpn tun always` 同时安装独立的用户级回退任务。在锐捷连接期间，它通过本机代理检查 ChatGPT 和 Google、GitHub 中至少一项。连续探测失败约 8 秒、托管启动检查失败或等待规则等阶段卡住时，会尝试断开唯一可识别的锐捷服务，恢复普通 TUN 并检查路由。目标是在断网 30 秒内回退。这个时间针对系统代理外网连通性。个别程序直接使用系统 DNS 时，失败记录可能继续缓存，建议同时检查 `vpn doctor` 的两条结果。系统休眠、客户端无响应和上游节点故障都可能影响恢复时间。不会切换节点或断开 OpenVPN、Tailscale。锐捷客户端可能仍显示在线，下次请从客户端重新登录。
 
 ```sh
-vpn tun on
 vpn status
 vpn tun status
+vpn doctor https://git.office.example
 ```
+
+将示例网址换成自己的内网服务。常开模式应显示 `always: true` 和 `guard.running: true`。连接后检查 `active` 以及两条访问路径，退出后检查 `waiting-ruijie` 和原 TUN。切回按需模式前先退出锐捷，运行 `vpn tun off`，在 Verge 中关闭手动 TUN，再运行 `vpn tun on`。
 
 - `active · standalone` 表示 Multi VPN 已通过本机控制接口，在内核中临时加载公司域名规则和 TUN。按最长后缀优先，已断开的绑定仅拦截内网、保留地址及无法解析的请求，公网地址继续匹配后续规则。退出分流后恢复最新的 Verge 文件配置。订阅、节点、系统代理绕过和终端环境均保持原样。
 - `active · bridge` 表示兼容的 Clash 管理器已经核对公司规则，Multi VPN 仅叠加临时 TUN。两个工具通过当前用户的本地快照协作，管理器加入或退出时先撤销旧的临时配置。
 - `waiting-system-proxy` 先检查 Verge 的 HTTP 和 HTTPS 系统代理是否均指向本机混合端口。`waiting-rules` 等待管理器确认当前绑定。`user-config` 请检查手动 TUN、自定义嗅探、模式和端口。客户端开关与内核不一致时也会暂停，不自动覆盖手动配置。
 - 首次启用需管理员确认，安装当前用户专用的系统助手 `/Library/LaunchDaemons/io.github.ybwdaisy.multi-vpn.scope.<uid>.plist`。它只管理物理网卡的四条接口作用域路由，不执行用户目录的脚本。默认安装不会启用。
+- 请在 RG-SSLVPN 客户端内登录。仅打开 macOS VPN 开关可能只建立虚拟网卡。若出现 `waiting-ruijie-routes`，先确认锐捷登录成功，再用 `vpn doctor <内网网址>` 检查实际路径。
 - 锐捷连接后，后台核对物理网卡、网关、隧道接口、两条 /1 路由和 Clash 绑定。条件满足后，临时启用公网 IPv4 TUN 和 443 端口 TLS/QUIC 域名识别，保留私网、公司 VPN 路由和系统 DNS。订阅与客户端保存的配置不变。域名识别不解密内容。
-- 如果原先未启用 Clash DNS，会在内核内临时按系统默认 IPv4 DNS 和各自路由网卡解析，不新增监听端口、不启用 Fake-IP、不修改 macOS DNS。原先已启用的自定义 Clash DNS 保持原状。
+- 按需模式下，如果原先未启用 Clash DNS，会在内核内临时按系统默认 IPv4 DNS 和各自路由网卡解析，不新增监听端口、不启用 Fake-IP、不修改 macOS DNS。原先已启用的自定义 Clash DNS 保持原状。
+- 启动时最多检查四轮，要求系统代理和 TUN 同一轮都能连通。持续失败会撤销本次托管变更。
 - `active` 表示已应用。锐捷断开会撤销托管配置和助手添加的路由，显示 `waiting-ruijie`。用户后台失联时系统助手根据心跳过期清理作用域路由。自定义 TUN 或已开启的域名识别可能显示 `user-config`，请先核对冲突。
-- 启用时用显式代理和绕过显式代理两条路径访问 ChatGPT、Google 和 GitHub 的公开检测地址。失败后撤销本次配置并暂停，`vpn tun status` 可查失败阶段。排查后可再次执行 `vpn tun on`。此检查仅在应用时进行。不会每天主动切换节点或强制退出其他 VPN。
+- 启用时用显式代理和绕过显式代理两条路径访问 ChatGPT、Google 和 GitHub 的公开检测地址。失败后撤销本次配置并暂停，`vpn tun status` 可查失败阶段。排查后可再次执行 `vpn tun on`。按需模式仅在应用时检查。不会每天主动切换节点或强制退出其他 VPN。
 - `vpn tun off` 关闭自动分流并保留助手。`vpn tun remove` 同时卸载助手，需要管理员确认。升级前如要替换助手版本，先用原版本执行 `vpn tun remove`，升级完再启用。
 
 四方共存建议先开 Verge 系统代理、Tailscale 和 OpenVPN，再连接锐捷。先检查其他 VPN 服务器和 Tailscale 控制服务的独立出口。本功能不代管其他 VPN 的服务器路由、登录或保活，也不接管 IPv6。重启或切换网络后重新检查 `vpn status`、`vpn doctor` 和 Tailscale 在线状态。系统代理正常不代表 TUN 生效，可用 `curl -4 --noproxy '*' -I https://github.com` 配合 Clash 连接面板查看实际入口。

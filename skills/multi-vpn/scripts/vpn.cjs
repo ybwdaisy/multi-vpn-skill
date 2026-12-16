@@ -194,7 +194,7 @@ async function setup(args) {
 }
 
 function watch() {
-  let busy=false,rerun=false,stopping=false,fast;
+  let busy=false,rerun=false,stopping=false,fast,burst=0;
   async function sync() {
     if(stopping)return;
     if(busy){rerun=true;return;}
@@ -212,8 +212,13 @@ function watch() {
       if(restoreError)throw restoreError;
       await split.tick(snapshot,live);
       clearTimeout(fast);
-      if(['waiting-rules','waiting-scope','network-changed','settling'].includes(split.state().phase)&&
-         split.enabled() && live.ruijie.device)fast=setTimeout(sync,3000);
+      const phase=split.state().phase;
+      if(!live.ruijie.device||phase==='active')burst=0;
+      if(['waiting-rules','waiting-scope','network-changed','settling','waiting-dns'].includes(phase)&&
+         split.enabled() && live.ruijie.device){
+        const quick=read(path.join(root,'tun.enabled'),0)==='always'&&burst++<14;
+        fast=setTimeout(sync,quick?900:3000);
+      }
     } catch(error) {
       console.error(new Date().toISOString(),error.code||'refresh failed');
       if(split.enabled()||split.owner()){
@@ -248,10 +253,11 @@ function watch() {
 async function main(args) {
   const action = args.shift() || 'status';
   if (['help','--help','-h'].includes(action))
-    return 'vpn setup [--verify <url>] | list | status | doctor <url> | add <zone> [--via openvpn|ruijie|tailscale] [--probe host] [--dns ip] | remove <zone> | tun on|off|status|remove | uninstall';
+    return 'vpn setup [--verify <url>] | list | status | doctor <url> | add <zone> [--via openvpn|ruijie|tailscale] [--probe host] [--dns ip] | remove <zone> | tun on|always|off|status|remove | uninstall';
   if (process.platform !== 'darwin') throw Error('Requires macOS');
   if (action === 'setup') return setup(args);
   if (action === 'watch') return watch();
+  if (action === 'tun-guard') return require('./guard.cjs').guard({root,read,write}).run();
   if (action === 'tun' && args.length<=1) return split.command(args[0]||'status');
   if (action === 'uninstall') {
     if (!ownedBin()) throw Error('未找到本工具管理的 vpn');
@@ -269,6 +275,8 @@ async function main(args) {
     const targets = args.filter(a=>a!=='--json');
     if (targets.length !== 1) throw Error('vpn doctor <hostname or origin>');
     const report = network.diagnose(targets[0],snapshot,proxy);
+    if(report.binding?.via==='ruijie' && live.ruijie.state==='waiting-routes')
+      report.warnings.push('锐捷尚未检测到公司路由，请检查 RG-SSLVPN 客户端登录状态');
     if (json) return report;
     return [report.target,'预期出口 '+(report.binding?.via || '系统默认')+' '+(report.binding?.device || ''),
       ...report.answers.map(a=>a.ip+' → '+a.device),'系统 HTTP '+report.system+' · Clash HTTP '+report.throughProxy,...report.warnings].join('\n');
@@ -285,11 +293,16 @@ async function main(args) {
   if (action === 'status') {
     lines.push('规则快照 '+(current?'已同步':'未同步'));
     if (proxy) lines.push('Clash 规则 '+(proxy.applied?.status || '等待接管'));
-    const t=split.state();
-    if(split.enabled()||split.owner())lines.push('锐捷自动分流 '+t.phase+(t.backend?' · '+t.backend:'')+(t.tun?' · '+t.tun+' → '+t.device+' · 网关 '+t.gateway:''));
+    const t=await split.command('status');
+    if(t.always)lines.push('TUN 常开 · '+(t.phase==='active'?'锐捷托管':t.phase==='waiting-ruijie'?'等待锐捷连接':'切换状态 '+t.phase));
+    if(t.guard)lines.push('独立回退保护 '+(t.guard.running?'运行中':'未就绪')+' · '+t.guard.phase);
+    if(t.warning)lines.push(t.warning);
+    if(t.enabled||split.owner())lines.push('锐捷自动分流 '+t.phase+(t.backend?' · '+t.backend:'')+(t.tun?' · '+t.tun+' → '+t.device+' · 网关 '+t.gateway:''));
     for (const warning of conflicts) lines.push('重叠路由 '+warning);
     lines.unshift(...Object.entries(live).map(([key,v])=>key+' '+v.state+' '+(v.device || '')));
     lines.push(proxy ? 'Verge '+proxy.port+' · TUN '+(proxy.tun?.enabled?'开':'关')+' · 系统代理 '+(proxy.systemProxy?'开':'未就绪') : '系统原生路由');
+    if(live.ruijie.state==='waiting-routes')
+      lines.push('锐捷已创建虚拟网卡，尚未检测到公司路由。请在 RG-SSLVPN 客户端确认已登录，系统 VPN 开关不能代替客户端登录。');
     if (proxy && live.tailscale.device && !proxy.systemProxy) lines.push('Tailscale 共存时请启用 Verge 系统代理');
   }
   return lines.join('\n') || '暂无规则';

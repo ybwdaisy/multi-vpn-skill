@@ -87,19 +87,22 @@ function session(t,options={}) {
   const stateFile=path.join(root,'runtime.json');
   if(!options.solo)write(stateFile,{phase:'ready',updatedAt:new Date().toISOString(),selection:{client:'verge'},
     ports:{http:7897},systemProxy:{matches:true},vpnIntranet:{status:'configured',bindings:snap.bindings}});
-  write(path.join(root,'tun.enabled'),1);
+  write(path.join(root,'tun.enabled'),options.always?'always':1);
   const base={tun:{enable:!!options.manual},mode:'rule','mixed-port':7897,rules:['MATCH,main']};
   const proxy='HTTPEnable : 1\nHTTPSEnable : 1\nHTTPPort : 7897\nHTTPSPort : 7897\nHTTPProxy : 127.0.0.1\nHTTPSProxy : 127.0.0.1';
 
-  let active=base,time=0,link=route,changes=0;
-  const connect=()=>({ctx:{config:base,root},inspect:async()=>active,reload:async c=>{
+  const original=options.always?{...base,dns:{enable:true,'enhanced-mode':'fake-ip'},tun:{...base.tun,device:'utun9','auto-route':true,'auto-detect-interface':true}}:base;
+  if(options.always)base.dns=original.dns;
+  let active=original,time=0,link=route,changes=0;
+  const connect=options.absent?()=>{throw Error('not running')}:()=>({ctx:{config:base,root},inspect:async()=>active,reload:async c=>{
     changes++;
+    if(c===base&&options.always){active=original;return;}
     active={...c,tun:{...c.tun,device:c.tun.enable?'utun2':''},sniffing:!!c.sniffer};
     if(c.tun.enable && options.partial)active.tun['route-address']=[];
   }});
   const split=create({root,write,read,stateFile},{connect,clock:()=>time,sleep:async()=>{},currentVPN:()=>live,
-    system:(bin,args)=>args[0]==='--proxy'?(options.noProxy?'':proxy):bin.endsWith('route')?link:bin.endsWith('netstat')?table:dns,
-    scopeReady:()=>true,probe:async(_,direct)=>!(options.outage&&direct)});
+    system:(bin,args)=>args[0]==='--proxy'?(options.noProxy?'':proxy):bin.endsWith('route')?link:bin.endsWith('netstat')?table:options.always?'resolver #1\n nameserver[0] : 10.1.1.1':dns,
+    scopeReady:()=>true,probe:options.probe || (async(_,direct)=>!(options.outage&&direct))});
   return {split,config:()=>active,stateFile,write,read,changes:()=>changes,active:()=>active.tun.enable,link:r=>{link=r;},
     tick:async()=>{time+=3000;await split.tick(snap,live);}};
 }
@@ -177,4 +180,78 @@ for(const scenario of ['manual','noProxy','outage','partial'])test('standalone s
   assert.equal(s.changes(),['manual','noProxy'].includes(scenario)?0:2);
   assert(!s.split.owner());
   assert.deepEqual(s.config().rules,['MATCH,main']);
+});
+
+test('pending Ruijie routes withdraw a previous lease and give a distinct status',async t=>{
+ const s=session(t);
+ await s.tick();await s.tick();
+ await s.split.before(snap,{...live,ruijie:{state:'waiting-routes',device:null}});
+ assert.equal(s.split.state().phase,'waiting-ruijie-routes');
+ assert(!s.active());
+ assert(!s.split.owner());
+});
+for (const failures of [0,2,3,4])test('startup failures tolerated within budget: '+failures,async t=>{
+ let n=0;
+ const s=session(t,{probe:async(_,direct)=>!direct||++n>failures});
+ await s.tick();await s.tick();
+ assert.equal(n,Math.min(4,failures+1));
+ assert.equal(s.active(),failures<4);
+ assert.equal(s.split.state().phase,failures<4?'active':'paused-after-failure');
+});
+test('both paths must succeed in the same round',async t=>{
+ let n=0,first=true;
+ const s=session(t,{probe:async(_,direct=false)=>{if(first){first=false;return true}if(!direct)n++;return (n%2===0)===direct}});
+ await s.tick();await s.tick();
+ assert.equal(n,4);
+ assert(!s.active());
+});
+
+test('status warns before connecting with a manual TUN and does not change it',async t=>{
+  const s=session(t,{manual:true});
+  await s.split.before(snap,{...live,ruijie:{device:null,state:'disconnected'}});
+  const status=await s.split.command('status');
+  assert.equal(status.phase,'waiting-ruijie');
+  assert.match(status.warning,/手动 TUN/);
+  assert.equal(s.changes(),0);
+  assert(s.active());
+  await s.split.command('off');
+  assert.equal((await s.split.command('status')).warning,undefined);
+});
+test('status does not flag the managed TUN or fail without Verge',async t=>{
+  const s=session(t);
+  await s.tick(); await s.tick();
+  assert.equal((await s.split.command('status')).warning,undefined);
+  assert.equal(s.changes(),1);
+  const absent=session(t,{absent:true}).split;
+  assert.equal((await absent.command('status')).warning,undefined);
+});
+for(const solo of [false,true])test('always restores stock TUN, DNS and mode after two reconnections, solo='+solo,async t=>{
+ const s=session(t,{solo,manual:true,always:true});
+ for(let n=0;n<2;n++){
+  await s.tick();await s.tick();await s.tick();
+  assert.equal(s.split.state().phase,'active');assert(s.split.owner().plain);
+  assert.equal(s.config().dns['enhanced-mode'],'redir-host');
+  await s.split.before(snap,{...live,ruijie:{device:null,state:'disconnected'}});
+  assert(s.active());assert.equal(s.config().dns['enhanced-mode'],'fake-ip');assert(!s.split.owner());
+  assert.deepEqual(s.config().rules,['MATCH,main']);
+ }
+ assert.equal(s.changes(),4);
+});
+test('always activation failure parks until the independent guard disconnects Ruijie',async t=>{
+ const s=session(t,{manual:true,always:true,outage:true});await s.tick();await s.tick();
+ assert.equal(s.split.state().phase,'paused-after-failure');assert(s.split.owner());
+ await s.split.before(snap,{...live,ruijie:{device:null,state:'disconnected'}});
+ assert(!s.split.owner());assert(s.active());
+});
+test('always prepares a scoped uplink before publication and waits for matching rules',async t=>{
+ const s=session(t,{manual:true,always:true});
+ const peer=s.read(s.stateFile),path=require('node:path'),fs=require('node:fs');
+ const lease=path.join(path.dirname(s.stateFile),'tun.lease');
+ s.write(s.stateFile,{...peer,vpnIntranet:{status:'configured',bindings:[]}});
+ await s.tick();assert.equal(s.split.state().phase,'waiting-rules');
+ assert(fs.existsSync(lease));assert(!s.split.owner());assert.equal(s.changes(),0);
+ s.write(s.stateFile,peer);await s.tick();await s.tick();
+ assert.equal(s.split.state().phase,'active');
+ await s.split.before(snap,{...live,ruijie:{device:null,state:'disconnected'}});
+ assert(!fs.existsSync(lease));assert(!s.split.owner());
 });
