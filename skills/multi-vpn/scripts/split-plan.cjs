@@ -62,7 +62,7 @@ function resolverPaths(dns,devices,lookup) {
 function plan(live,snapshot,route,table,dns,lookup) {
   const rg=live.ruijie.device, link=physical(route);
   if (!rg || !link || !snapshot.bindings.some(b=>b.via==='ruijie' && b.device===rg)) return null;
-  const vpn=new Set(Object.values(live).map(x=>x.device).filter(Boolean));
+  const vpn=new Set(Object.values(live).map(x=>x.device).concat(live.openvpn?.tunnelblick||[]).filter(Boolean));
   const rows=table.split('\n').map(s=>s.trim().split(/\s+/)).filter(([n,,f,d])=>
     vpn.has(d)&&n!=='default'&&f&&!/[WI]/.test(f)&&/^\d/.test(n));
   if(!['0/1','128.0/1'].every(p=>rows.some(([n,,,d])=>d===rg&&n===p)))return null;

@@ -134,7 +134,7 @@ function create({root,stateFile,write,read}, deps={}) {
     if(!scopeReady(root,p.link))return record('waiting-scope',{...p.link});
     if(!plain&&!await probe(port))return release('waiting-network');
     const latest=currentVPN();
-    if(!enabled() || snapshot.bindings.some(b=>latest[b.via]?.device!==b.device) ||
+    if(!enabled() || snapshot.bindings.some(b=>!network.stillBound(b,latest)) ||
        verge.systemPort(system('/usr/sbin/scutil',['--proxy']))!==port || !scopeReady(root,p.link))
       return release('network-changed');
     const latestPeer=network.proxyState(stateFile);
@@ -168,7 +168,7 @@ function create({root,stateFile,write,read}, deps={}) {
         await (deps.sleep||delay)(250);
       }
       const after=currentVPN();
-      if(!enabled() || snapshot.bindings.some(b=>after[b.via]?.device!==b.device))return release('network-changed');
+      if(!enabled() || snapshot.bindings.some(b=>!network.stillBound(b,after)))return release('network-changed');
       write(file('owner'),{...saved,pending:false});
       record('active',{...meta,tun:applied.tun.device});
     }catch {
