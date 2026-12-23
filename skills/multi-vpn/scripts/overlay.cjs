@@ -46,8 +46,8 @@ function overlay(input,{bindings,hosts,dnsOnly}) {
     filters.add(domain);
     let target='REJECT';
     if(device) {
-      if(!/^utun\d+$/.test(device)||!['openvpn','ruijie','tailscale'].includes(via))throw Error('Invalid VPN interface');
-      target='multi-vpn-'+via;
+      if(!/^utun\d+$/.test(device)||!['openvpn','ruijie','tailscale','tunnelblick'].includes(via))throw Error('Invalid VPN interface');
+      target='multi-vpn-'+via+(via==='tunnelblick'?'-'+device:'');
       if(names.has(target)||(nodes.has(target)&&nodes.get(target)!==device))throw Error('Conflicting VPN outbound');
       nodes.set(target,device);
       if(resolver) {

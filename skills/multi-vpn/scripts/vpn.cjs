@@ -83,7 +83,11 @@ function edit(action, args) {
       cfg.bindings = cfg.bindings.filter(b => b.zone !== zone);
     } else {
       let via = options.via || binding?.via;
-      if (options.probe || !via) {
+      if (via === 'route') {
+        const ip = options.probe ?? binding?.routeIP;
+        if (!require('./route-binding.cjs').minimumPrefix(ip))
+          throw Error('请用 --via route --probe <内网 IPv4> 指定公司私网路由');
+      } else if (options.probe || !via) {
         if (!options.probe && zone.startsWith('.')) throw Error('子域规则请指定 --via 或 --probe <内网主机>');
         const host = network.origin(options.probe || zone).hostname;
         if (!network.matches(host,zone)) throw Error('探测主机超出后缀范围');
@@ -93,6 +97,7 @@ function edit(action, args) {
       }
       if (binding && binding.via !== via) throw Error('已有其他绑定，请先移除');
       const next = {zone,via};
+      if (via === 'route') next.routeIP = options.probe ?? binding.routeIP;
       if (options.dns) next.dns = options.dns;
       if (!binding) cfg.bindings.push(next);
       else Object.assign(binding,next);
@@ -253,7 +258,7 @@ function watch() {
 async function main(args) {
   const action = args.shift() || 'status';
   if (['help','--help','-h'].includes(action))
-    return 'vpn setup [--verify <url>] | list | status | doctor <url> | add <zone> [--via openvpn|ruijie|tailscale] [--probe host] [--dns ip] | remove <zone> | tun on|always|off|status|remove | uninstall';
+    return 'vpn setup [--verify <url>] | list | status | doctor <url> | add <zone> [--via openvpn|ruijie|tailscale|route] [--probe host|private-ip] [--dns ip] | remove <zone> | tun on|always|off|status|remove | uninstall';
   if (process.platform !== 'darwin') throw Error('Requires macOS');
   if (action === 'setup') return setup(args);
   if (action === 'watch') return watch();
@@ -269,7 +274,8 @@ async function main(args) {
   if (['add','remove'].includes(action)) return edit(action,args);
   const json = args.includes('--json');
   const live = devices();
-  const snapshot = network.build(read(settingsFile,network.importLegacy({})),live);
+  const settings = read(settingsFile,network.importLegacy({}));
+  const snapshot = network.build(settings,live);
   const proxy = await split.standaloneState(snapshot).catch(()=>null) || network.proxyState(stateFile);
   if (action === 'doctor') {
     const targets = args.filter(a=>a!=='--json');
@@ -288,9 +294,14 @@ async function main(args) {
   const current = !!last && Math.abs(Date.now()-last.generatedAt) <= 45000 &&
     JSON.stringify(bindings) === JSON.stringify(last.bindings);
   if (json) return {bindings,dnsOnly,live,proxy,split:await split.command('status'),installed:ownedBin(),current,conflicts};
-  const lines = bindings.map(b=>b.zone+' → '+b.via+' · '+(b.device || (b.offline ? '已断开' : '不可用')));
+  const lines = bindings.map(b=>{
+    const cfg = settings.bindings.find(item=>item.zone===b.zone);
+    const via = cfg.via==='route' ? cfg.routeIP+(b.device?' → '+b.via:'') : b.via;
+    return b.zone+' → '+via+' · '+(b.device || (b.offline ? '已断开' : '不可用'));
+  });
   lines.push(...dnsOnly.map(zone=>zone+' · 仅真实 DNS'));
   if (action === 'status') {
+    for (const nic of live.openvpn.tunnelblick || []) lines.push('Tunnelblick · '+(nic || '等待接口'));
     lines.push('规则快照 '+(current?'已同步':'未同步'));
     if (proxy) lines.push('Clash 规则 '+(proxy.applied?.status || '等待接管'));
     const t=await split.command('status');

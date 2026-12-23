@@ -5,6 +5,8 @@ const net = require('node:net');
 const fs = require('node:fs');
 const {desiredZones, desiredHosts, hostname} = require('./sources.cjs');
 
+const routing = require('./route-binding.cjs');
+
 const bundles = new Map([
   ['org.openvpn.client.app', 'openvpn'],
   ['cn.com.ruijie.sslvpn', 'ruijie'],
@@ -15,7 +17,8 @@ const bundles = new Map([
 const providers = [...new Set(bundles.values())];
 
 function run(file, args) {
-  return execFileSync(file, args, {encoding:'utf8', timeout:3000, stdio:['ignore','pipe','pipe']});
+  // launchd's C locale makes ps escape non-ASCII paths.
+  return execFileSync(file, args, {env:{...process.env,LC_ALL:'en_US.UTF-8'},encoding:'utf8', timeout:3000, stdio:['ignore','pipe','pipe']});
 }
 
 // A macOS NetworkExtension can report Connected before the Ruijie app
@@ -51,7 +54,7 @@ function discover(command = run) {
     const unique = device && result[key].length === 1 && devices.filter(x => x === device).length === 1;
     if(unique && key==='ruijie' && pendingRuijie(command('/usr/sbin/netstat',['-rn','-f','inet']),device))
       return [key,{device:null,state:'waiting-routes',pendingDevice:device}];
-    return [key, {device:unique ? device : null, state:unique ? 'connected' : result[key].length ? 'ambiguous' : 'disconnected'}];
+    return [key, {...(key==='openvpn' ? {tunnelblick:routing.tunnelblick(command)} : {}), device:unique ? device : null, state:unique ? 'connected' : result[key].length ? 'ambiguous' : 'disconnected'}];
   }));
 }
 
@@ -66,7 +69,7 @@ function routes(host, command = run) {
 
 // Compare the company's IPv4 prefixes only. Ignore default and link routes.
 function overlaps(devices, command = run) {
-  const adapters = Object.values(devices).map(v=>v.device).filter(Boolean);
+  const adapters = Object.values(devices).map(v=>v.device).concat(devices.openvpn?.tunnelblick || []).filter(Boolean);
   if (adapters.length < 2) return [];
   const rows = command('/usr/sbin/netstat',['-rn','-f','inet']).split('\n');
   const ranges = [];
@@ -111,13 +114,21 @@ function importLegacy(legacy) {
     dnsOnly, sources:legacy.vpnIntranetSources ?? []};
 }
 
-function build(settings, devices, now = Date.now()) {
+function build(settings, devices, now = Date.now(), command = run) {
   if (settings.version !== 1 || !Array.isArray(settings.bindings)) throw Error('Unsupported multi-vpn settings');
   const {domains,dnsOnly} = desiredZones({domains:settings.bindings.map(b => b.zone),dnsOnly:settings.dnsOnly});
   if (domains.length !== settings.bindings.length) throw Error('Duplicate zone');
-  const bindings = settings.bindings.map(({zone,via,dns}) => {
-    if (!providers.includes(via) || suffix(zone) !== zone) throw Error('Invalid zone binding');
+  let table;
+  const bindings = settings.bindings.map(({zone,via,dns,routeIP}) => {
+    if ((!providers.includes(via) && via !== 'route') || suffix(zone) !== zone) throw Error('Invalid zone binding');
     if (dns !== undefined && !net.isIP(dns)) throw Error('DNS must be a literal address');
+    if (via === 'route') {
+      if (table === undefined) {
+        try { table = command('/usr/sbin/netstat',['-rn','-f','inet']); } catch { table = null; }
+      }
+      const {via:owner,device,offline} = routing.resolve(routeIP,devices,command,table);
+      return {zone,via:owner,device,...(dns ? {dns} : {}),...(offline ? {offline:true} : {})};
+    }
     return {zone,via,device:devices[via].device,...(dns ? {dns} : {}),
       ...(devices[via].state==='disconnected' && devices[via].device===null ? {offline:true} : {})};
   }).sort((a,b) => b.zone.length-a.zone.length || a.zone.localeCompare(b.zone));
@@ -170,4 +181,8 @@ function diagnose(input, snapshot, proxy) {
     proxy.applied?.bindings?.some(b => b.zone === binding.zone && b.device === expected))) ? check(proxy.port) : 'skipped';
   return {target:url.origin,binding,answers,system,throughProxy,warnings};
 }
-module.exports = {overlaps,providers,discover,routes,infer,suffix,matches,importLegacy,build,origin,proxyState,diagnose};
+function stillBound(binding, live) {
+  if (binding.via !== 'tunnelblick') return live[binding.via]?.device === binding.device;
+  return !binding.device || live.openvpn?.tunnelblick?.filter(n=>n===binding.device).length === 1;
+}
+module.exports = {stillBound,overlaps,providers,discover,routes,infer,suffix,matches,importLegacy,build,origin,proxyState,diagnose};

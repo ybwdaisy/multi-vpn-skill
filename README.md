@@ -39,9 +39,27 @@ vpn doctor http://git.office.example
 `.corp.example` 匹配所有层级的子域，根域沿用原策略。`corp.example` 同时包含根域。嵌套后缀中，更具体的优先。重复改绑先用 `vpn remove .corp.example`。
 
 - 已知内网服务时，可用 `vpn add .corp.example --probe git.corp.example`。所有解析结果都指向同一个已识别的 VPN 才会自动绑定。
-- `--via` 可选 `openvpn`、`ruijie`、`tailscale`。连接、登录、断开均在各客户端操作。
+- `--via` 可选 `openvpn`、`ruijie`、`tailscale`、`route`。连接、登录、断开均在各客户端操作。
 - 有专用 DNS 时，使用 `vpn add .corp.example --via openvpn --dns 10.0.0.53`。先确认 DNS 服务器的系统路由。仅排除 Fake-IP 可用 `vpn add .internal.example --dns-only`。
 - `vpn status --json` 显示系统接口、IPv4 重叠路由、规则与代理状态。`vpn doctor` 对比系统及显式代理的 HTTP 响应，路由不符时跳过相应请求。HTTP 200 仍需核对浏览器是否到达预期页面。
+
+## 同时连接多个 Tunnelblick 内网
+
+每家公司选一个稳定的内网服务 IPv4，先在 Tunnelblick 连好 VPN，确认 macOS 已经有到该地址的公司路由。将示例后缀和 IP 换成自己的值。使用 Clash Verge 时请先更新 [Clash Smart Routing](https://github.com/ybwdaisy/clash-smart-routing-skill) 和后台管理器。已绑定到其他模式的后缀需先用 `vpn remove .north.example` 移除该条，再重新添加。
+
+```sh
+vpn add .north.example --via route --probe 10.21.8.7
+vpn add .south.example --via route --probe 172.20.12.7
+vpn status
+vpn doctor http://git.north.example
+vpn doctor http://git.south.example
+```
+
+`--via route` 保存内网 IPv4，每次刷新查询系统路由，按当前 VPN 接口转发整个后缀。改配置名、换网卡编号都不需要重新绑定。它不向探测 IP 发送请求，也不修改 DNS 或系统路由。若公司迁移网段，重新执行该后缀的添加命令更新 IP。
+
+- 仅支持有明确路由的 RFC 1918 私网 IPv4。Tunnelblick 需保留当前 OpenVPN 连接状态日志。也可识别已连接的 OpenVPN Connect 和锐捷接口。原来的 `--probe 主机名` 仍用于一次性判断 VPN 类型。
+- 选择能代表该公司网段的地址。两家公司共用相同地址空间时，系统路由可能无法区分。相同优先级的不同出口、未知网卡、路由查询失败时阻止该后缀。仅剩默认路由时，公网地址沿用原规则，私网请求仍会被阻止。
+- 各客户端仍负责连接。两条隧道应只接管各自内网。断开、重连后等 `vpn status` 同步，再检查 `vpn doctor` 的实际出口和 HTTP 响应。
 
 ## 锐捷全隧道和 Clash Verge TUN 同时使用
 
