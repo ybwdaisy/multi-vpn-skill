@@ -61,6 +61,38 @@ function refresh() {
   });
 }
 
+function publicCommand(args, discover = devices) {
+  const [action = 'list', input] = args;
+  if (action === 'list' && args.length <= 1) {
+    const names = read(settingsFile).bindings.flatMap(b => b.publicHosts || []);
+    return names.sort().join('\n') || '暂无公网例外';
+  }
+  if (!['add','remove'].includes(action) || args.length !== 2)
+    throw Error('vpn public list | add/remove <hostname>');
+  const host = require('./sources.cjs').hostname(input);
+  return locked(() => {
+    const cfg = read(settingsFile);
+    const binding = cfg.bindings.filter(b => network.matches(host,b.zone))
+      .sort((a,b) => b.zone.length - a.zone.length)[0];
+    if (!binding || (action === 'add' && host === binding.zone.replace(/^\./,'')))
+      throw Error('请输入已配置 VPN 后缀下的完整子域名');
+    // A narrower zone may have been added since the original exception.
+    // Never let an old parent entry silently reappear after removal.
+    for (const other of cfg.bindings) {
+      if (other !== binding && other.publicHosts?.includes(host))
+        other.publicHosts = other.publicHosts.filter(name => name !== host);
+    }
+    const names = new Set(binding.publicHosts);
+    if (action === 'add') names.add(host);
+    else names.delete(host);
+    binding.publicHosts = [...names].sort();
+    const snapshot = network.build(cfg,discover());
+    write(settingsFile,cfg);
+    write(routesFile,snapshot);
+    return action+' '+host+' · '+binding.zone;
+  });
+}
+
 function edit(action, args) {
   const zone = network.suffix(args.shift());
   const options = {};
@@ -258,7 +290,7 @@ function watch() {
 async function main(args) {
   const action = args.shift() || 'status';
   if (['help','--help','-h'].includes(action))
-    return 'vpn setup [--verify <url>] | list | status | doctor <url> | add <zone> [--via openvpn|ruijie|tailscale|route] [--probe host|private-ip] [--dns ip] | remove <zone> | tun on|always|off|status|remove | uninstall';
+    return 'vpn setup [--verify <url>] | list | status | doctor <url> | add <zone> [--via openvpn|ruijie|tailscale|route] [--probe host|private-ip] [--dns ip] | remove <zone> | public list|add|remove [host] | tun on|always|off|status|remove | uninstall';
   if (process.platform !== 'darwin') throw Error('Requires macOS');
   if (action === 'setup') return setup(args);
   if (action === 'watch') return watch();
@@ -271,6 +303,7 @@ async function main(args) {
     for (const file of [agent,bin,routesFile]) fs.rmSync(file,{force:true});
     return '已停用，保留本地设置和备份。Clash 将恢复旧版内网配置。';
   }
+  if (action === 'public') return publicCommand(args);
   if (['add','remove'].includes(action)) return edit(action,args);
   const json = args.includes('--json');
   const live = devices();
@@ -299,6 +332,8 @@ async function main(args) {
     const via = cfg.via==='route' ? cfg.routeIP+(b.device?' → '+b.via:'') : b.via;
     return b.zone+' → '+via+' · '+(b.device || (b.offline ? '已断开' : '不可用'));
   });
+  for (const b of bindings) if (b.publicHosts?.length)
+    lines.push(b.zone+' · 公网例外 '+b.publicHosts.join(', '));
   lines.push(...dnsOnly.map(zone=>zone+' · 仅真实 DNS'));
   if (action === 'status') {
     for (const nic of live.openvpn.tunnelblick || []) lines.push('Tunnelblick · '+(nic || '等待接口'));
@@ -321,4 +356,4 @@ async function main(args) {
 if (require.main === module) main(process.argv.slice(2)).then(value=>{
   if (value !== undefined) console.log(typeof value === 'string' ? value : JSON.stringify(value,null,2));
 }).catch(error=>{console.error(error.message);process.exitCode=1;});
-module.exports = {edit,refresh,main};
+module.exports = {edit,refresh,main,publicCommand};

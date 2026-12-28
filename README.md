@@ -38,6 +38,18 @@ vpn doctor http://git.office.example
 
 `.corp.example` 匹配所有层级的子域，根域沿用原策略。`corp.example` 同时包含根域。嵌套后缀中，更具体的优先。重复改绑先用 `vpn remove .corp.example`。
 
+如果官网也落在公司后缀里，先确认它解析到公网地址。联动时先更新 Clash Smart Routing，再更新 Multi VPN 并重新加载两个管理器。用以下命令指定完整主机名。
+
+```sh
+vpn public add www.corp.example
+vpn public list
+vpn doctor https://www.corp.example
+vpn doctor https://git.corp.example
+# 撤销时运行 vpn public remove www.corp.example
+```
+
+例外归属最具体的 VPN 后缀。只有 `www.corp.example` 回到普通分流，`api.www.corp.example` 和 `git.corp.example` 仍走 VPN。删除后缀也会移除它的例外。不要把内部主机加入此列表。规则在联动的 Clash 或独立托管的锐捷 TUN 中生效，不改系统路由、公司 DNS 和原生 VPN 配置。断开、过期和网卡不明确时保留原有保护。
+
 - 已知内网服务时，可用 `vpn add .corp.example --probe git.corp.example`。所有解析结果都指向同一个已识别的 VPN 才会自动绑定。
 - `--via` 可选 `openvpn`、`ruijie`、`tailscale`、`route`。连接、登录、断开均在各客户端操作。
 - 有专用 DNS 时，使用 `vpn add .corp.example --via openvpn --dns 10.0.0.53`。先确认 DNS 服务器的系统路由。仅排除 Fake-IP 可用 `vpn add .internal.example --dns-only`。

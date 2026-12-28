@@ -108,6 +108,22 @@ function matches(host, zone) {
   return zone.startsWith('.') ? host.endsWith(zone) : host === zone || host.endsWith('.' + zone);
 }
 
+// Each exception belongs to a specific zone and disappears with that zone.
+function publicNames(binding) {
+  const names = binding.publicHosts;
+  if (names === undefined) return {};
+  const apex = binding.zone.replace(/^\./,'');
+  if (!Array.isArray(names) || names.length > 64 || names.some(name =>
+      hostname(name) !== name || !name.endsWith('.'+apex)))
+    throw Error('Invalid VPN public hostname');
+  return {publicHosts:[...new Set(names)].sort()};
+}
+
+function bindingFor(host,bindings) {
+  const match = bindings.find(b => matches(host,b.zone));
+  return match?.device && match.publicHosts?.includes(host) ? undefined : match;
+}
+
 function importLegacy(legacy) {
   const {domains,dnsOnly} = desiredZones(legacy.vpnIntranetZones);
   return {version:1, bindings:domains.map(zone => ({zone,via:'openvpn'})),
@@ -119,7 +135,9 @@ function build(settings, devices, now = Date.now(), command = run) {
   const {domains,dnsOnly} = desiredZones({domains:settings.bindings.map(b => b.zone),dnsOnly:settings.dnsOnly});
   if (domains.length !== settings.bindings.length) throw Error('Duplicate zone');
   let table;
-  const bindings = settings.bindings.map(({zone,via,dns,routeIP}) => {
+  const bindings = settings.bindings.map(binding => {
+    const {zone,via,dns,routeIP} = binding;
+    const exceptions = publicNames(binding);
     if ((!providers.includes(via) && via !== 'route') || suffix(zone) !== zone) throw Error('Invalid zone binding');
     if (dns !== undefined && !net.isIP(dns)) throw Error('DNS must be a literal address');
     if (via === 'route') {
@@ -127,12 +145,17 @@ function build(settings, devices, now = Date.now(), command = run) {
         try { table = command('/usr/sbin/netstat',['-rn','-f','inet']); } catch { table = null; }
       }
       const {via:owner,device,offline} = routing.resolve(routeIP,devices,command,table);
-      return {zone,via:owner,device,...(dns ? {dns} : {}),...(offline ? {offline:true} : {})};
+      return {zone,via:owner,device,...(dns ? {dns} : {}),...(offline ? {offline:true} : {}),...exceptions};
     }
     return {zone,via,device:devices[via].device,...(dns ? {dns} : {}),
-      ...(devices[via].state==='disconnected' && devices[via].device===null ? {offline:true} : {})};
+      ...(devices[via].state==='disconnected' && devices[via].device===null ? {offline:true} : {}),...exceptions};
   }).sort((a,b) => b.zone.length-a.zone.length || a.zone.localeCompare(b.zone));
-  return {version:1,generatedAt:now, bindings,dnsOnly,hosts:desiredHosts(settings.sources)};
+  const hosts = desiredHosts(settings.sources);
+  for (const b of bindings) {
+    if (b.publicHosts?.some(name => Object.hasOwn(hosts,name)))
+      throw Error('Public hostname conflicts with a private VPN mapping');
+  }
+  return {version:1,generatedAt:now, bindings,dnsOnly,hosts};
 }
 
 function origin(text) {
@@ -157,7 +180,7 @@ function proxyState(file) {
 
 function diagnose(input, snapshot, proxy) {
   const url = origin(input);
-  const binding = snapshot.bindings.find(b => matches(url.hostname,b.zone));
+  const binding = bindingFor(url.hostname,snapshot.bindings);
   const answers = routes(url.hostname);
   const expected = binding?.device;
   const warnings = [];
@@ -185,4 +208,4 @@ function stillBound(binding, live) {
   if (binding.via !== 'tunnelblick') return live[binding.via]?.device === binding.device;
   return !binding.device || live.openvpn?.tunnelblick?.filter(n=>n===binding.device).length === 1;
 }
-module.exports = {stillBound,overlaps,providers,discover,routes,infer,suffix,matches,importLegacy,build,origin,proxyState,diagnose};
+module.exports = {bindingFor,stillBound,overlaps,providers,discover,routes,infer,suffix,matches,importLegacy,build,origin,proxyState,diagnose};

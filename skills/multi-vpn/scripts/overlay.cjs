@@ -1,12 +1,20 @@
 'use strict';
 // Only used in the standalone, explicitly enabled Ruijie runtime. The snapshot
 // was normalized by network.build; more-specific suffixes precede broader ones.
-  // A VPN suffix may include public sites. Only a fresh, unambiguous
-  // disconnect can fall through, and only for a resolved public destination.
+  // Connected tunnels allow exact opt-outs. On disconnect, only a fresh,
+  // unambiguous offline state may pass resolved public destinations.
   function vpnProviderFor(bindings, index) {
     var b = bindings[index], zone = b.zone, apex = zone.replace(/^\./, "");
     var conditions = ["DOMAIN-SUFFIX," + apex];
     if (zone !== apex) conditions.push("NOT,((DOMAIN," + apex + "))");
+    // Fall through to ordinary routing, including past any broader VPN.
+    // Offline/stale guards and a more-specific binding still take precedence.
+    if (b.device) bindings.slice(0, index + 1).forEach(function (owner) {
+      if (!owner.device) return;
+      (owner.publicHosts || []).forEach(function (host) {
+        if (host.endsWith("." + apex)) conditions.push("NOT,((DOMAIN," + host + "))");
+      });
+    });
     // A disconnected child must not be picked up by a broader VPN.
     bindings.slice(0, index).forEach(function (child) {
       var name = child.zone.replace(/^\./, "");
