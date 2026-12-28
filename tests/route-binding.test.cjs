@@ -72,3 +72,19 @@ test('worker discovery uses current address, never the profile label or log hist
     assert.deepEqual(routing.tunnelblick(command,{},()=>routing.connectedAddress(good)),[null]);
   }
 });
+
+test('exact exceptions remain attached to their route when Tunnelblick devices swap',()=>{
+  const cfg=structuredClone(config);
+  cfg.bindings[0].publicHosts=['www.north.example'];
+  for(const [a,b] of [['utun6','utun11'],['utun11','utun6']]){
+    const snap=network.build(cfg,live,10,run(a,b));
+    const out=overlay({rules:['MATCH,old'],proxies:[]},snap);
+    assert.equal(network.bindingFor('www.north.example',snap.bindings),undefined);
+    assert.equal(network.bindingFor('api.www.north.example',snap.bindings).device,a);
+    assert.equal(network.bindingFor('www.south.example',snap.bindings).device,b);
+    assert.equal(out['rule-providers']['multi-vpn-zone-0'].payload[0],
+      'AND,((DOMAIN-SUFFIX,north.example),(NOT,((DOMAIN,north.example))),(NOT,((DOMAIN,www.north.example))))');
+    assert.equal(out['rule-providers']['multi-vpn-zone-1'].behavior,'domain');
+    assert.equal(out.rules.at(-1),'MATCH,old');
+  }
+});
