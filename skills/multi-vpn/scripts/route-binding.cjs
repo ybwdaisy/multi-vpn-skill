@@ -14,16 +14,38 @@ function lastAddress(file) {
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.uid !== 0 || (stat.mode & 0o022)) return null;
-    const buf = Buffer.alloc(Math.min(98304, stat.size));
-    const size = fs.readSync(fd, buf, 0, buf.length, stat.size - buf.length);
-    return connectedAddress(buf.toString('utf8', 0, size));
+    return readState(fd, stat.size);
   } finally { fs.closeSync(fd); }
 }
 
+// Long-lived sessions can have days of traffic logs after CONNECTED.
+// Search newest first; preserve the split line and never skip a newer state.
+function readState(fd, end) {
+  const buf = Buffer.alloc(Math.min(96 * 1024, end));
+  let carry = '';
+  while (end > 0) {
+    const size = Math.min(end, buf.length);
+    end -= size;
+    if (fs.readSync(fd, buf, 0, size, end) !== size) return null;
+    const text = buf.toString('latin1', 0, size) + carry;
+    const boundary = end === 0 ? 0 : text.indexOf('\n') + 1;
+    if (end && !boundary) return null; // no complete line in a full block
+    carry = text.slice(0, boundary);
+    const result = newestState(text.slice(boundary));
+    if (result !== undefined) return result;
+  }
+  return null;
+}
+
+function newestState(log) {
+  const state = [...log.matchAll(/^\S+ \S+ (MANAGEMENT: >STATE:[^\r\n]*|OpenVPN \d+\.\d+[^\r\n]*|SIGTERM\[[^\r\n]*)/gm)].at(-1);
+  if (!state) return undefined;
+  const match = /^MANAGEMENT: >STATE:\d+,CONNECTED,SUCCESS,([^,]+),/.exec(state[1]);
+  return match && net.isIPv4(match[1]) ? match[1] : null;
+}
+
 function connectedAddress(log) {
-  const state = [...log.matchAll(/^\S+ \S+ MANAGEMENT: >STATE:\d+,([^\r\n]+)/gm)].at(-1);
-  const [phase, result, ip] = state?.[1].split(',') || [];
-  return phase === 'CONNECTED' && result === 'SUCCESS' && net.isIPv4(ip) ? ip : null;
+  return newestState(log) ?? null;
 }
 
 function tunnelblick(run, links = os.networkInterfaces(), address = lastAddress) {
